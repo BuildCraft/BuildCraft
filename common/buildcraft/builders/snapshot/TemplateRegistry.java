@@ -9,8 +9,9 @@ package buildcraft.builders.snapshot;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 
-import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
@@ -32,11 +33,11 @@ public enum TemplateRegistry implements ITemplateRegistry {
 
     @Override
     public void addHandler(ITemplateHandler handler, EnumHandlerPriority priority) {
-        handlers.get(priority).add(handler);
+        if (!handlers.get(priority).contains(handler)) handlers.get(priority).add(handler);
     }
 
     @Override
-    public boolean handle(World world, BlockPos pos, EntityPlayer player, ItemStack stack) {
+    public boolean handle(World world, BlockPos pos, PlayerEntity player, ItemStack stack) {
         for (EnumHandlerPriority priority : EnumHandlerPriority.VALUES) {
             for (ITemplateHandler handler : handlers.get(priority)) {
                 if (handler.handle(world, pos, player, stack)) {

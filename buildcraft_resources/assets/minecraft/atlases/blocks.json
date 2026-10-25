@@ -1,0 +1,69 @@
+{
+  "sources": [
+    {
+      "type": "minecraft:directory",
+      "source": "blocks",
+      "prefix": "blocks/"
+    },
+    {
+      "type": "minecraft:directory",
+      "source": "items",
+      "prefix": "items/"
+    },
+    {
+      "type": "minecraft:directory",
+      "source": "icons",
+      "prefix": "icons/"
+    },
+    {
+      "type": "minecraft:directory",
+      "source": "lasers",
+      "prefix": "lasers/"
+    },
+    {
+      "type": "minecraft:directory",
+      "source": "pipes",
+      "prefix": "pipes/"
+    },
+    {
+      "type": "minecraft:directory",
+      "source": "addons",
+      "prefix": "addons/"
+    },
+    {
+      "type": "minecraft:directory",
+      "source": "filler",
+      "prefix": "filler/"
+    },
+    {
+      "type": "minecraft:single",
+      "resource": "buildcraftbuilders:robot"
+    },
+    {
+      "type": "minecraft:directory",
+      "source": "triggers",
+      "prefix": "triggers/"
+    },
+    {
+      "type": "minecraft:directory",
+      "source": "gates",
+      "prefix": "gates/"
+    },
+    {
+      "type": "minecraft:directory",
+      "source": "plugs",
+      "prefix": "plugs/"
+    },
+    {
+      "type": "minecraft:directory",
+      "source": "wires",
+      "prefix": "wires/"
+    },
+    {
+      "type": "buildcraftenergy:fluids"
+    },
+    {
+      "type": "buildcraftlib:legacy_sprites"
+    }
+  ]
+}

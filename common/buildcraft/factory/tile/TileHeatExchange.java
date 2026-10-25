@@ -1,885 +1,429 @@
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0
+ * Native multiblock heat exchange. Remake by FelixMantra.
+ */
 package buildcraft.factory.tile;
 
 import java.io.IOException;
-import java.util.ArrayDeque;
-import java.util.Deque;
-import java.util.List;
-
-import javax.annotation.Nonnull;
-import javax.annotation.Nullable;
-
-import net.minecraft.block.Block;
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.client.Minecraft;
-import net.minecraft.entity.player.EntityPlayer;
+import java.util.*;
+import net.fabricmc.fabric.api.transfer.v1.context.ContainerItemContext;
+import net.fabricmc.fabric.api.transfer.v1.fluid.*;
+import net.fabricmc.fabric.api.transfer.v1.storage.*;
+import net.fabricmc.fabric.api.transfer.v1.storage.base.CombinedStorage;
+import net.fabricmc.fabric.api.transfer.v1.transaction.*;
+import net.minecraft.block.*;
+import net.minecraft.block.entity.BlockEntityType;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.EnumHand;
-import net.minecraft.util.EnumParticleTypes;
-import net.minecraft.util.ITickable;
-import net.minecraft.util.NonNullList;
-import net.minecraft.util.math.AxisAlignedBB;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Vec3d;
-import net.minecraft.world.World;
-
-import net.minecraftforge.common.capabilities.Capability;
-import net.minecraftforge.fluids.Fluid;
-import net.minecraftforge.fluids.FluidRegistry;
-import net.minecraftforge.fluids.FluidStack;
-import net.minecraftforge.fluids.capability.IFluidHandler;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
-import buildcraft.api.blocks.ICustomRotationHandler;
-import buildcraft.api.core.BCLog;
-import buildcraft.api.core.EnumPipePart;
-import buildcraft.api.recipes.BuildcraftRecipeRegistry;
-import buildcraft.api.recipes.IRefineryRecipeManager;
-import buildcraft.api.recipes.IRefineryRecipeManager.ICoolableRecipe;
-import buildcraft.api.recipes.IRefineryRecipeManager.IHeatableRecipe;
-import buildcraft.api.tiles.IDebuggable;
-
-import buildcraft.lib.block.BlockBCBase_Neptune;
-import buildcraft.lib.block.VanillaRotationHandlers;
-import buildcraft.lib.cap.CapabilityHelper;
-import buildcraft.lib.fluid.FluidSmoother;
-import buildcraft.lib.fluid.Tank;
-import buildcraft.lib.fluid.TankManager;
-import buildcraft.lib.misc.BoundingBoxUtil;
-import buildcraft.lib.misc.CapUtil;
-import buildcraft.lib.misc.FluidUtilBC;
-import buildcraft.lib.misc.InventoryUtil;
-import buildcraft.lib.misc.MathUtil;
-import buildcraft.lib.misc.SoundUtil;
-import buildcraft.lib.misc.VecUtil;
-import buildcraft.lib.misc.data.IdAllocator;
-import buildcraft.lib.net.PacketBufferBC;
-import buildcraft.lib.tile.TileBC_Neptune;
-
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.*;
+import net.minecraft.util.collection.DefaultedList;
+import net.minecraft.util.math.*;
+import buildcraft.api.recipes.*;
+import buildcraft.api.recipes.IRefineryRecipeManager.*;
+import buildcraft.api.tiles.*;
 import buildcraft.factory.BCFactoryBlocks;
 import buildcraft.factory.block.BlockHeatExchange;
+import buildcraft.factory.block.BlockHeatExchange.EnumExchangePart;
+import buildcraft.lib.block.BlockBCBase_Neptune;
+import buildcraft.lib.compat.FluidStackBC;
+import buildcraft.lib.fluid.*;
+import buildcraft.lib.misc.*;
+import buildcraft.lib.misc.data.IdAllocator;
+import buildcraft.lib.net.PacketBufferBC;
+import buildcraft.lib.tile.*;
 
-public class TileHeatExchange extends TileBC_Neptune implements ITickable, IDebuggable {
+/** Three to five aligned blocks exchange equal volumes through four transactional tanks. */
+public class TileHeatExchange extends TileBC_Neptune implements TickingBlockEntity, IDebuggable, IHasWork {
     public static final IdAllocator IDS = TileBC_Neptune.IDS.makeChild("HeatExchanger");
-    public static final int NET_ID_CHANGE_SECTION = IDS.allocId("CHANGE_SECTION");
-    public static final int NET_ID_TANK_IN = IDS.allocId("TANK_IN");
-    public static final int NET_ID_TANK_OUT = IDS.allocId("TANK_OUT");
-    public static final int NET_ID_STATE = IDS.allocId("STATE");
+    public static final int WARMUP_TICKS = 120;
+    private static final long[] RATES = {405, 810, 1620}; // Original 5/10/20 mB per tick.
+    private ExchangeSection section;
+    private boolean formed, checkNeighbours = true, changed = true;
+    private List<BlockPos> structure = List.of();
+    private long nextCheck, revision;
+    private int structureSize;
 
-    /** the maximum amount of fluid that can be transferred per tick for each number of middle sections. numbers need to
-     * be divisors of 1000 */
-    private static final int[] FLUID_MULT = { 5, 10, 20 };
-
-    @Override
-    public IdAllocator getIdAllocator() {
-        return IDS;
+    public TileHeatExchange(BlockEntityType<?> type, BlockPos pos, BlockState state) { super(type,pos,state); }
+    @Override public IdAllocator getIdAllocator() { return IDS; }
+    public ExchangeSection getSection() { return section; }
+    public boolean isStart() { return formed && section instanceof ExchangeSectionStart; }
+    public boolean isEnd() { return formed && section instanceof ExchangeSectionEnd; }
+    public boolean isFormed() { return formed; }
+    public int getStructureSize() { return structureSize; }
+    public Direction getFacing() { return getCachedState().get(BlockBCBase_Neptune.PROP_FACING); }
+    public TileHeatExchange getClientEnd() {
+        if(world==null || !isStart() || structureSize<3 || structureSize>5)return null;
+        BlockPos at=pos.offset(getFacing().rotateYCounterclockwise(),structureSize-1);
+        return world.isChunkLoaded(at) && world.getBlockEntity(at) instanceof TileHeatExchange end
+            && end.isEnd() && end.getFacing()==getFacing()?end:null;
     }
 
-    protected ExchangeSection section;
-    private boolean checkNeighbours;
-
-    @Override
-    public void readFromNBT(NBTTagCompound nbt) {
-        super.readFromNBT(nbt);
-
-        NBTTagCompound nbtSection = nbt.getCompoundTag("section");
-        if (!nbtSection.hasNoTags()) {
-            if (nbtSection.getBoolean("start")) {
-                section = new ExchangeSectionStart(this, nbtSection);
-            } else {
-                section = new ExchangeSectionEnd(this, nbtSection);
+    private record Scan(List<TileHeatExchange> tiles, boolean complete) {}
+    private Scan scan() {
+        Deque<TileHeatExchange> found = new ArrayDeque<>(); found.add(this);
+        boolean complete = true;
+        Direction facing = getFacing();
+        for (Direction direction : List.of(facing.rotateYClockwise(),facing.rotateYCounterclockwise())) {
+            for (int i=1;i<=6;i++) {
+                BlockPos at=pos.offset(direction,i);
+                if (!world.isChunkLoaded(at)) { complete=false; break; }
+                if (!(world.getBlockEntity(at) instanceof TileHeatExchange other) || other.getFacing()!=facing) break;
+                if(!other.isStorageAvailable()) {complete=false;break;}
+                if (direction==facing.rotateYClockwise()) found.addFirst(other); else found.addLast(other);
             }
         }
-        checkNeighbours = true;
+        return new Scan(List.copyOf(found),complete);
     }
-
-    @Override
-    public NBTTagCompound writeToNBT(NBTTagCompound nbt) {
-        super.writeToNBT(nbt);
-        if (section != null) {
-            nbt.setTag("section", section.writeToNbt());
+    /** Does not load chunks; retained native views also validate the complete current structure. */
+    private boolean structureLive() {
+        if (!formed || !isStorageAvailable() || structure.size()<3 || structure.size()>5) return false;
+        Direction facing=getFacing();
+        for(BlockPos at:structure) {
+            if(!world.isChunkLoaded(at) || !(world.getBlockEntity(at) instanceof TileHeatExchange other)
+                || !other.isStorageAvailable() || other.getFacing()!=facing || !other.formed || !other.structure.equals(structure)) return false;
         }
-        return nbt;
-    }
-
-    @Override
-    public void update() {
-        if (checkNeighbours) {
-            checkNeighbours = false;
-            Deque<TileHeatExchange> exchangers = findAdjacentExchangers();
-            if (world.isRemote) {
-                // Find the start + end sections and link them up
-                if (exchangers.size() > 2) {
-                    TileHeatExchange start = exchangers.getFirst();
-                    TileHeatExchange end = exchangers.getLast();
-                    if (start.isStart() && end.isEnd()) {
-                        ((ExchangeSectionStart) start.section).endSection = (ExchangeSectionEnd) end.section;
-                    }
-                }
-                for (TileHeatExchange tile : exchangers) {
-                    tile.redrawBlock();
-                }
-            } else {
-                if (exchangers.isEmpty()) {
-                    // Something went wrong when searching
-                    // (as normally this deque will contain this)
-                    checkNeighbours = true;
-                } else if (exchangers.size() < 3) {
-                    for (TileHeatExchange tile : exchangers) {
-                        tile.removeSection();
-                    }
-                } else if (exchangers.size() > 5) {
-                    // TODO: Remove all exchangers sections
-                } else {
-                    ExchangeSectionStart sectionStart = null;
-                    ExchangeSectionEnd sectionEnd = null;
-                    for (TileHeatExchange exchange : exchangers) {
-                        // For efficiency, only run this check once.
-                        exchange.checkNeighbours = false;
-                        if (exchange.section instanceof ExchangeSectionStart) {
-                            if (sectionStart == null) {
-                                sectionStart = (ExchangeSectionStart) exchange.section;
-                            } else {
-                                // TODO: Attempt to merge sections together!
-                            }
-                        } else if (exchange.section instanceof ExchangeSectionEnd) {
-                            if (sectionEnd == null) {
-                                sectionEnd = (ExchangeSectionEnd) exchange.section;
-                            } else {
-                                // TODO: Attempt to merge sections together!
-                            }
-                        }
-                        exchange.section = null;
-                    }
-                    if (sectionStart == null) {
-                        sectionStart = new ExchangeSectionStart(exchangers.getFirst());
-                    }
-                    if (sectionEnd == null) {
-                        sectionEnd = new ExchangeSectionEnd(exchangers.getLast());
-                    }
-                    sectionStart.endSection = sectionEnd;
-                    sectionStart.middleCount = exchangers.size() - 2;
-                    exchangers.getFirst().setSection(sectionStart);
-                    exchangers.getLast().setSection(sectionEnd);
-                    for (TileHeatExchange exchange : exchangers) {
-                        exchange.sendNetworkUpdate(NET_ID_CHANGE_SECTION);
-                    }
-                }
-            }
+        // A newly attached same-facing block changes the endpoint even before its first scheduled tick.
+        for(BlockPos at:List.of(structure.get(0).offset(facing.rotateYClockwise()),
+                structure.get(structure.size()-1).offset(facing.rotateYCounterclockwise()))) {
+            if(!world.isChunkLoaded(at))return false;
+            if(world.getBlockEntity(at) instanceof TileHeatExchange other && other.getFacing()==facing)return false;
         }
-        if (section != null) {
-            section.tick();
-        }
-    }
-
-    private void removeSection() {
-        if (section == null) {
-            return;
-        }
-        BCLog.logger.info("[] removing section...");
-        NonNullList<ItemStack> list = NonNullList.create();
-        section.tankManager.addDrops(list);
-        InventoryUtil.dropAll(getWorld(), getPos(), list);
-        section = null;
-        sendNetworkUpdate(NET_ID_CHANGE_SECTION);
-    }
-
-    private Deque<TileHeatExchange> findAdjacentExchangers() {
-        EnumFacing thisFacing = getFacing();
-        if (thisFacing == null) {
-            // Odd. This means that we are getting a property from a different block
-            return new ArrayDeque<>();
-        }
-        EnumFacing dirToStart = thisFacing.rotateY();
-        EnumFacing dirToEnd = thisFacing.rotateYCCW();
-        Deque<TileHeatExchange> exchangers = new ArrayDeque<>();
-        exchangers.add(this);
-        for (int i = 1; i < 6; i++) {
-            TileEntity neighbour = getLocalTile(pos.offset(dirToStart, i));
-            if (neighbour instanceof TileHeatExchange) {
-                TileHeatExchange other = (TileHeatExchange) neighbour;
-                if (other.getFacing() != thisFacing) {
-                    break;
-                }
-                exchangers.addFirst(other);
-            } else {
-                break;
-            }
-        }
-        for (int i = 1; i < 6; i++) {
-            TileEntity neighbour = getLocalTile(pos.offset(dirToEnd, i));
-            if (neighbour instanceof TileHeatExchange) {
-                TileHeatExchange other = (TileHeatExchange) neighbour;
-                if (other.getFacing() != thisFacing) {
-                    break;
-                }
-                exchangers.addLast(other);
-            } else {
-                break;
-            }
-        }
-        return exchangers;
-    }
-
-    private void setSection(ExchangeSection section) {
-        if (this.section != section) {
-            this.section = section;
-            section.setTile(this);
-            sendNetworkUpdate(NET_ID_CHANGE_SECTION);
-        }
-    }
-
-    @Override
-    public void readPayload(int id, PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
-        if (side == Side.CLIENT) {
-            if (id == NET_RENDER_DATA) {
-                readPayload(NET_ID_CHANGE_SECTION, buffer, side, ctx);
-            } else if (id == NET_ID_CHANGE_SECTION) {
-                if (buffer.readBoolean()) {
-                    boolean start = buffer.readBoolean();
-                    if (start) {
-                        section = section instanceof ExchangeSectionStart ? section : new ExchangeSectionStart(this);
-                    } else {
-                        section = section instanceof ExchangeSectionEnd ? section : new ExchangeSectionEnd(this);
-                    }
-                    section.readPayload(NET_ID_CHANGE_SECTION, buffer, side, ctx);
-                } else {
-                    section = null;
-                }
-                checkNeighbours = true;
-            } else if (section != null) {
-                section.readPayload(id, buffer, side, ctx);
-            }
-        }
-    }
-
-    @Override
-    public void writePayload(int id, PacketBufferBC buffer, Side side) {
-        if (side == Side.SERVER) {
-            if (id == NET_RENDER_DATA) {
-                writePayload(NET_ID_CHANGE_SECTION, buffer, side);
-            } else if (id == NET_ID_CHANGE_SECTION) {
-                if (section == null) {
-                    buffer.writeBoolean(false);
-                } else {
-                    buffer.writeBoolean(true);
-                    buffer.writeBoolean(section instanceof ExchangeSectionStart);
-                    section.writePayload(id, buffer, side);
-                }
-            } else if (section != null) {
-                section.writePayload(id, buffer, side);
-            }
-        }
-    }
-
-    @Override
-    @SideOnly(Side.CLIENT)
-    public AxisAlignedBB getRenderBoundingBox() {
-        if (section instanceof ExchangeSectionStart) {
-            // Temp
-            return BoundingBoxUtil.makeAround(VecUtil.convertCenter(getPos()), 10);
-        }
-        return super.getRenderBoundingBox();
-    }
-
-    @Override
-    public <T> T getCapability(@Nonnull Capability<T> capability, EnumFacing facing) {
-        if (section != null) {
-            return section.caps.getCapability(capability, facing);
-        }
-        return null;
-    }
-
-    @Override
-    public boolean onActivated(
-        EntityPlayer player, EnumHand hand, EnumFacing facing, float hitX, float hitY, float hitZ
-    ) {
-        if (section != null) {
-            return section.tankManager.onActivated(player, pos, hand);
-        }
-        return false;
-    }
-
-    @Override
-    public void invalidate() {
-        super.invalidate();
-        if (section instanceof ExchangeSectionStart) {
-            ((ExchangeSectionStart) section).endSection = null;
-        }
-    }
-
-    @Override
-    public void validate() {
-        super.validate();
-        checkNeighbours = true;
-    }
-
-    @Override
-    public void onNeighbourBlockChanged(Block block, BlockPos nehighbour) {
-        if (nehighbour.getY() != pos.getY()) {
-            // Heat exchange tiles can only be horizontally adjacent
-            return;
-        }
-        checkNeighbours = true;
-    }
-
-    @Override
-    public void addDrops(NonNullList<ItemStack> toDrop, int fortune) {
-        super.addDrops(toDrop, fortune);
-        if (section != null) {
-            section.tankManager.addDrops(toDrop);
-        }
-    }
-
-    /** Called by {@link Block#rotateBlock(World, BlockPos, EnumFacing)} and
-     * {@link ICustomRotationHandler#attemptRotation(World, BlockPos, IBlockState, EnumFacing)} when the
-     * {@link EnumFacing} is {@link EnumFacing#UP} or {@link EnumFacing#DOWN}.
-     * <p>
-     * If this exchanger is not part of a larger structure then this will rotate this block 90 degrees. If this is part
-     * of a larger structure then all adjacent heat exchangers will be rotated 180 degrees to swap the start and end
-     * blocks. */
-    public boolean rotate() {
-        EnumFacing thisFacing = getFacing();
-        if (thisFacing == null) {
-            return false;
-        }
-        Deque<TileHeatExchange> exchangers = findAdjacentExchangers();
-        if (exchangers.size() == 1) {
-            // Just this one tile, so rotate this by 90 degrees
-            world.setBlockState(
-                getPos(),
-                getCurrentState().withProperty(
-                    BlockHeatExchange.PROP_FACING, VanillaRotationHandlers.ROTATE_HORIZONTAL.next(thisFacing)
-                )
-            );
-        } else {
-            // Rotate every heat exchanger 180 degrees
-            ExchangeSectionStart start = null;
-            ExchangeSectionEnd end = null;
-            for (TileHeatExchange exchange : exchangers) {
-                if (exchange.section instanceof ExchangeSectionStart) {
-                    start = (ExchangeSectionStart) exchange.section;
-                } else if (exchange.section instanceof ExchangeSectionEnd) {
-                    end = (ExchangeSectionEnd) exchange.section;
-                }
-                exchange.section = null;
-                world.setBlockState(
-                    exchange.getPos(),
-                    exchange.getCurrentState().withProperty(BlockHeatExchange.PROP_FACING, thisFacing.getOpposite())
-                );
-                exchange.checkNeighbours = true;
-                exchange.markChunkDirty();
-            }
-            if (start != null) {
-                TileHeatExchange tile = exchangers.getLast();
-                tile.section = start;
-                start.setTile(tile);
-                tile.markChunkDirty();
-                tile.sendNetworkUpdate(NET_ID_CHANGE_SECTION);
-            }
-
-            if (end != null) {
-                TileHeatExchange tile = exchangers.getFirst();
-                tile.section = end;
-                end.setTile(tile);
-                tile.markChunkDirty();
-                tile.sendNetworkUpdate(NET_ID_CHANGE_SECTION);
-            }
-        }
-
-        SoundUtil.playSlideSound(getWorld(), getPos());
         return true;
     }
-
-    public boolean isStart() {
-        return section instanceof ExchangeSectionStart;
+    private void bind(ExchangeSection value) {
+        section=value; revision++; changed=true;
+        if(value==null)tankManager.replace();
+        else { value.attach(this); tankManager.replace(value.tankOutput,value.tankInput); }
+        markDirty();
     }
-
-    public boolean isEnd() {
-        return section instanceof ExchangeSectionEnd;
-    }
-
-    public ExchangeSection getSection() {
-        return section;
-    }
-
-    @Nullable
-    EnumFacing getFacing() {
-        IBlockState state = getCurrentStateForBlock(BCFactoryBlocks.heatExchange);
-        if (state == null) {
-            return null;
+    private void reconcile() {
+        Scan scan=scan();var tiles=scan.tiles;
+        if(!scan.complete || tiles.size()<3 || tiles.size()>5) {
+            for(var tile:tiles) {
+                if(tile.formed || tile.structureSize!=tiles.size()) { tile.revision++; tile.changed=true; tile.markDirty(); }
+                tile.formed=false;tile.structure=List.of();tile.structureSize=tiles.size();
+                tile.checkNeighbours=false;tile.nextCheck=world.getTime()+20;
+                if(tile.section instanceof ExchangeSectionStart start)start.endSection=null;
+                tile.updateModel();
+            }
+            return;
         }
-        return state.getValue(BlockBCBase_Neptune.PROP_FACING);
+        var positions=tiles.stream().map(tile->tile.getPos().toImmutable()).toList();
+        boolean unchanged=tiles.stream().allMatch(tile->tile.formed && tile.structure.equals(positions))
+            && tiles.get(0).section instanceof ExchangeSectionStart
+            && tiles.get(tiles.size()-1).section instanceof ExchangeSectionEnd
+            && tiles.subList(1,tiles.size()-1).stream().allMatch(tile->tile.section==null);
+        if(!unchanged) {
+            ExchangeSectionStart start=null; ExchangeSectionEnd end=null;
+            for(var tile:tiles) {
+                if(start==null && tile.section instanceof ExchangeSectionStart found)start=found;
+                if(tile.section instanceof ExchangeSectionEnd found)end=found;
+            }
+            if(start==null)start=new ExchangeSectionStart(tiles.get(0));
+            if(end==null)end=new ExchangeSectionEnd(tiles.get(tiles.size()-1));
+            for(var tile:tiles) {
+                ExchangeSection extra=tile.section;
+                if(extra!=null && extra!=start && extra!=end)mergeOrRecover(extra,extra instanceof ExchangeSectionStart?start:end);
+            }
+            // Detach every old ownership binding before moving the two surviving sections.
+            for(var tile:tiles) {tile.formed=false;tile.bind(null);}
+            tiles.get(0).bind(start);tiles.get(tiles.size()-1).bind(end);
+            start.endSection=end;start.middleCount=tiles.size()-2;
+            for(var tile:tiles) {tile.structure=positions;tile.structureSize=tiles.size();tile.formed=true;tile.changed=true;}
+        }
+        for(var tile:tiles) {
+            tile.checkNeighbours=false;tile.nextCheck=world.getTime()+20;tile.updateModel();
+        }
     }
-
-    @Override
-    public void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
-        if (section == null) {
-            left.add("section = null");
+    /** Merged structures keep compatible contents; excess/incompatible contents become exact recoverable shards. */
+    private static void mergeOrRecover(ExchangeSection extra, ExchangeSection target) {
+        var drops=DefaultedList.<ItemStack>of();
+        try(Transaction tx=Transaction.openOuter()) {
+            for(int i=0;i<2;i++) {
+                var from=(i==0?extra.tankInput:extra.tankOutput).getStorage();
+                var to=(i==0?target.tankInput:target.tankOutput).getStorage();
+                if(from.isResourceBlank())continue;
+                var fluid=from.getResource();long amount=from.getAmount();
+                long moved=to.insert(fluid,amount,tx);
+                if(from.extract(fluid,amount,tx)!=amount)throw new IllegalStateException("Heat section changed during merge");
+                buildcraft.api.items.FluidItemDrops.addFluidDrops(drops,FluidStackBC.of(fluid,amount-moved));
+            }
+            tx.commit();
+        }
+        InventoryUtil.dropAll(extra.tile.world,extra.tile.pos,drops);
+    }
+    private void updateModel() {
+        var state=getCachedState();Direction facing=getFacing();
+        EnumExchangePart part=isStart()?EnumExchangePart.START:isEnd()?EnumExchangePart.END:EnumExchangePart.MIDDLE;
+        boolean vertical=false;
+        if(formed && section!=null) {
+            Direction side=isStart()?Direction.DOWN:Direction.UP;BlockPos neighbor=pos.offset(side);
+            vertical=world.isChunkLoaded(neighbor) && FluidStorage.SIDED.find(world,neighbor,side.getOpposite())!=null;
+        }
+        var updated=state.with(BlockHeatExchange.PROP_PART,part)
+            .with(BlockHeatExchange.PROP_CONNECTED_LEFT,aligned(pos.offset(facing.rotateYClockwise()),facing))
+            .with(BlockHeatExchange.PROP_CONNECTED_RIGHT,aligned(pos.offset(facing.rotateYCounterclockwise()),facing))
+            .with(BlockHeatExchange.PROP_CONNECTED_Y,vertical);
+        if(!state.equals(updated)) {
+            world.setBlockState(pos,updated,Block.NOTIFY_LISTENERS);
+            world.updateNeighborsAlways(pos,state.getBlock());
+        }
+    }
+    private boolean aligned(BlockPos at,Direction facing) {
+        return world.isChunkLoaded(at) && world.getBlockState(at).isOf(BCFactoryBlocks.heatExchange)
+            && world.getBlockState(at).get(BlockBCBase_Neptune.PROP_FACING)==facing;
+    }
+    @Override public void onLoad() {super.onLoad();checkNeighbours=true;changed=true;}
+    @Override public void onNeighbourBlockChanged(Block block,BlockPos neighbor) {super.onNeighbourBlockChanged(block,neighbor);checkNeighbours=true;}
+    @Override public void tick() {
+        if(world==null || !isStorageAvailable())return;
+        if(world.isClient) {
+            if(section instanceof ExchangeSectionStart start) {
+                start.animate();
+                if(start.progressState==EnumProgressState.RUNNING && world.getTime()%5==0) {
+                    var end=getClientEnd();
+                    if(end!=null && end.section!=null) {
+                        var hot=end.section.tankInput.getFluidForRender();
+                        var cold=start.tankInput.getFluidForRender();
+                        if(hot!=null && hot.getFluid()==net.minecraft.fluid.Fluids.LAVA) {
+                            Direction out=getFacing().rotateYClockwise();
+                            world.addParticle(net.minecraft.particle.ParticleTypes.LARGE_SMOKE,pos.getX()+.5+out.getOffsetX()*.6,
+                                pos.getY()+.5,pos.getZ()+.5+out.getOffsetZ()*.6,out.getOffsetX()*.1,.03,out.getOffsetZ()*.1);
+                        }
+                        if(cold!=null && cold.getFluid()==net.minecraft.fluid.Fluids.WATER)
+                            world.addParticle(net.minecraft.particle.ParticleTypes.CLOUD,end.pos.getX()+.5,end.pos.getY()+1,
+                                end.pos.getZ()+.5,0,.1,0);
+                    }
+                }
+            }
+            return;
+        }
+        if(checkNeighbours || world.getTime()>=nextCheck || formed && !structureLive())reconcile();
+        if(section instanceof ExchangeSectionStart start) {
+            start.tick(structureLive());
+            if(structureLive()) {
+                output(start,start.getTile().getFacing().rotateYClockwise());
+                if(start.endSection!=null)output(start.endSection,Direction.UP);
+            }
+        }
+        if(changed && world.getTime()%10==0) {changed=false;sendNetworkUpdate(NET_RENDER_DATA);}
+    }
+    private static void output(ExchangeSection section,Direction direction) {
+        BlockPos neighbor=section.tile.pos.offset(direction);
+        if(!section.tile.world.isChunkLoaded(neighbor))return;
+        var destination=FluidStorage.SIDED.find(section.tile.world,neighbor,direction.getOpposite());
+        if(destination!=null)StorageUtil.move(section.tankOutput,destination,variant->true,FluidConstants.BUCKET,null);
+    }
+    @Override public Storage<FluidVariant> getFluidStorage(Direction side) {
+        if(world==null || world.isClient || section==null || !structureLive())return null;
+        ExchangeSection captured=section;long epoch=revision;Direction facing=getFacing();
+        Storage<FluidVariant> access=null;
+        if(side==null)access=tankManager;
+        else if(section instanceof ExchangeSectionStart) {
+            if(side==Direction.DOWN)access=section.tankInput;
+            else if(side==facing.rotateYClockwise())access=section.tankOutput;
         } else {
-            left.add("section = " + (section instanceof ExchangeSectionStart ? "start" : "end"));
-            section.getDebugInfo(left, right, side);
+            if(side==Direction.UP)access=section.tankOutput;
+            else if(side==facing.rotateYCounterclockwise())access=section.tankInput;
         }
+        return LiveTileStorage.of(access,FluidVariant.blank(),()->revision==epoch && section==captured && structureLive());
+    }
+    @Override public boolean hasWork() {
+        if(world==null || world.isClient || !structureLive())return false;
+        var controller=(TileHeatExchange)world.getBlockEntity(structure.get(0));
+        return controller!=null && controller.section instanceof ExchangeSectionStart start && start.exchange(false)>0;
+    }
+    @Override public boolean onActivated(PlayerEntity player,Hand hand,Direction face,float x,float y,float z) {
+        if(!canInteractWith(player) || section==null || player.getStackInHand(hand).getItem() instanceof buildcraft.api.tools.IToolWrench)return false;
+        var context=ContainerItemContext.forPlayerInteraction(player,hand);
+        if(world.isClient)return context.find(FluidStorage.ITEM)!=null;
+        Storage<FluidVariant> access=structureLive()?tankManager:new FluidStorageAccess(tankManager,false,true);
+        return FluidTransfers.interact(access,context,player);
+    }
+    @Override public ActionResult attemptRotation(PlayerEntity player,Direction side) {
+        if(!canInteractWith(player))return ActionResult.FAIL;
+        Scan scan=scan();
+        if(!scan.complete || scan.tiles.size()>5)return ActionResult.FAIL;
+        for(var tile:scan.tiles)if(!world.canPlayerModifyAt(player,tile.pos) || !tile.canPlayerEdit(player))return ActionResult.FAIL;
+        if(world.isClient)return ActionResult.SUCCESS;
+        Direction direction=scan.tiles.size()==1?getFacing().rotateYClockwise():getFacing().getOpposite();
+        for(var tile:scan.tiles) {tile.formed=false;tile.revision++;tile.checkNeighbours=true;}
+        for(var tile:scan.tiles)world.setBlockState(tile.pos,tile.getCachedState().with(BlockBCBase_Neptune.PROP_FACING,direction));
+        reconcile();
+        return ActionResult.CONSUME;
+    }
+    @Override public void writeNbt(NbtCompound nbt) {
+        super.writeNbt(nbt);
+        if(section!=null)nbt.put("section",section.writeNbt());
+    }
+    @Override public void readFromNBT(NbtCompound nbt) {
+        super.readFromNBT(nbt);
+        var data=nbt.getCompound("section");
+        if(data.isEmpty())bind(null);
+        else {
+            ExchangeSection restored=data.getBoolean("start")?new ExchangeSectionStart(this):new ExchangeSectionEnd(this);
+            if(restored instanceof ExchangeSectionStart start) {
+                start.progress=Math.max(0,Math.min(WARMUP_TICKS,data.getInt("progress")));
+                start.progressLast=start.progress;
+                start.progressState=start.progress==0?EnumProgressState.OFF:EnumProgressState.STOPPING;
+            }
+            bind(restored);
+            // Read actual old section tanks when no native root tank manager was saved.
+            if(!nbt.contains("tanks")) {
+                restored.tankInput.readFromNBT(data.getCompound("input"));
+                restored.tankOutput.readFromNBT(data.getCompound("output"));
+            }
+        }
+        formed=false;structure=List.of();checkNeighbours=true;
     }
 
-    static abstract class ExchangeSection {
-        final Tank tankInput, tankOutput;
-        final TankManager tankManager;
-        public final FluidSmoother smoothedTankInput, smoothedTankOutput;
-        public final CapabilityHelper caps = new CapabilityHelper();
+    public enum EnumProgressState {OFF,PREPARING,RUNNING,STOPPING}
+    public abstract static class ExchangeSection {
         private TileHeatExchange tile;
-
-        ExchangeSection(TileHeatExchange tile) {
-            tankInput = new Tank("input", 2 * Fluid.BUCKET_VOLUME, tile);
-            tankOutput = new Tank("output", 2 * Fluid.BUCKET_VOLUME, tile);
-            tankOutput.setCanFill(false);
-            tankManager = new TankManager(tankOutput, tankInput);
-            smoothedTankInput = createFluidSmoother(tankInput, NET_ID_TANK_IN);
-            smoothedTankOutput = createFluidSmoother(tankOutput, NET_ID_TANK_OUT);
-            this.setTile(tile);
+        public final ExchangeTank tankInput,tankOutput;
+        ExchangeSection(TileHeatExchange tile,boolean heating) {
+            this.tile=tile;
+            tankInput=new ExchangeTank("input",tile,false);
+            tankInput.setFilter(fluid->lookup(fluid,heating)!=null);
+            tankOutput=new ExchangeTank("output",tile,true);
         }
-
-        ExchangeSection(TileHeatExchange tile, NBTTagCompound nbt) {
-            this(tile);
-            tankInput.readFromNBT(nbt.getCompoundTag("input"));
-            tankOutput.readFromNBT(nbt.getCompoundTag("output"));
+        private void attach(TileHeatExchange tile) {
+            this.tile=tile;tankInput.attach(tile);tankOutput.attach(tile);
         }
-
-        FluidSmoother createFluidSmoother(Tank tank, int netId) {
-            return new FluidSmoother(w -> getTile().createAndSendMessage(netId, w), tank);
-        }
-
-        NBTTagCompound writeToNbt() {
-            NBTTagCompound nbt = new NBTTagCompound();
-            nbt.setTag("input", tankInput.serializeNBT());
-            nbt.setTag("output", tankOutput.serializeNBT());
-            return nbt;
-        }
-
-        void tick() {
-            World world = getTile().world;
-            smoothedTankInput.tick(world);
-            smoothedTankOutput.tick(world);
-        }
-
-        void readPayload(int id, PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
-            if (side == Side.CLIENT) {
-                if (id == NET_ID_CHANGE_SECTION) {
-                    readPayload(NET_ID_TANK_IN, buffer, side, ctx);
-                    readPayload(NET_ID_TANK_OUT, buffer, side, ctx);
-                    smoothedTankInput.resetSmoothing(getTile().world);
-                    smoothedTankOutput.resetSmoothing(getTile().world);
-                } else if (id == NET_ID_TANK_IN) {
-                    smoothedTankInput.handleMessage(getTile().world, buffer);
-                } else if (id == NET_ID_TANK_OUT) {
-                    smoothedTankOutput.handleMessage(getTile().world, buffer);
-                }
-            } else if (side == Side.SERVER) {
-
-            }
-        }
-
-        void writePayload(int id, PacketBufferBC buffer, Side side) {
-            if (side == Side.SERVER) {
-                if (id == NET_ID_CHANGE_SECTION) {
-                    writePayload(NET_ID_TANK_IN, buffer, side);
-                    writePayload(NET_ID_TANK_OUT, buffer, side);
-                } else if (id == NET_ID_TANK_IN) {
-                    smoothedTankInput.writeInit(buffer);
-                } else if (id == NET_ID_TANK_OUT) {
-                    smoothedTankOutput.writeInit(buffer);
-                }
-            } else if (side == Side.CLIENT) {
-
-            }
-        }
-
-        void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
-            left.add("tank_input = " + tankInput.getDebugString());
-            left.add("tank_output = " + tankOutput.getDebugString());
-            left.add("smoothed_input: ");
-            smoothedTankInput.getDebugInfo(left, right, side);
-            left.add("smoothed_output: ");
-            smoothedTankOutput.getDebugInfo(left, right, side);
-        }
-
-        public TileHeatExchange getTile() {
-            return tile;
-        }
-
-        public void setTile(TileHeatExchange tile) {
-            this.tile = tile;
-            tankInput.setTileEntity(tile);
-            tankOutput.setTileEntity(tile);
+        public TileHeatExchange getTile() {return tile;}
+        NbtCompound writeNbt() {
+            NbtCompound tag=new NbtCompound();tag.putBoolean("start",this instanceof ExchangeSectionStart);return tag;
         }
     }
-
-    public static class ExchangeSectionStart extends ExchangeSection {
-
+    public static final class ExchangeSectionEnd extends ExchangeSection {
+        ExchangeSectionEnd(TileHeatExchange tile) {super(tile,false);}
+    }
+    public static final class ExchangeSectionStart extends ExchangeSection {
         private ExchangeSectionEnd endSection;
         public int middleCount;
-        private int progress = 0;
-        private int progressLast = 0;
-        private EnumProgressState progressState = EnumProgressState.OFF;
-        private EnumProgressState lastSentState = EnumProgressState.OFF;
-        private int inputCoolantAmountCharge = 0;
-        private int inputHeatantAmountCharge = 0;
-
-        {
-            tankInput.setFilter(this::isHeatant);
-            caps.addCapabilityInstance(CapUtil.CAP_FLUIDS, tankInput, EnumPipePart.DOWN);
-            caps.addCapability(CapUtil.CAP_FLUIDS, this::getTankForSide, EnumPipePart.HORIZONTALS);
-        }
-
-        ExchangeSectionStart(TileHeatExchange tile) {
-            super(tile);
-        }
-
-        ExchangeSectionStart(TileHeatExchange tile, NBTTagCompound nbt) {
-            super(tile, nbt);
-            inputCoolantAmountCharge = nbt.getInteger("coolantCharge");
-            inputHeatantAmountCharge = nbt.getInteger("heatantCharge");
-        }
-
-        @Override
-        NBTTagCompound writeToNbt() {
-            NBTTagCompound nbt = new NBTTagCompound();
-            nbt.setBoolean("start", true);
-            nbt.setInteger("coolantCharge", inputCoolantAmountCharge);
-            nbt.setInteger("heatantCharge", inputHeatantAmountCharge);
-            return nbt;
-        }
-
-        @Override
-        void readPayload(int id, PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
-            super.readPayload(id, buffer, side, ctx);
-            if (side == Side.CLIENT) {
-                if (id == NET_ID_CHANGE_SECTION) {
-                    middleCount = buffer.readUnsignedByte();
-                } else if (id == NET_ID_STATE) {
-                    progressState = buffer.readEnumValue(EnumProgressState.class);
-                }
+        private int progress,progressLast;
+        private EnumProgressState progressState=EnumProgressState.OFF;
+        ExchangeSectionStart(TileHeatExchange tile) {super(tile,true);}
+        public ExchangeSectionEnd getEndSection() {return endSection;}
+        public EnumProgressState getProgressState() {return progressState;}
+        public double getProgress(float partial) {return (progressLast+(progress-progressLast)*partial)/WARMUP_TICKS;}
+        public int getWarmupTicks() {return progress;}
+        @Override NbtCompound writeNbt() {var tag=super.writeNbt();tag.putInt("progress",progress);return tag;}
+        private long exchange(boolean commit) {
+            if(endSection==null || middleCount<1 || middleCount>3)return 0;
+            var hot=lookup(endSection.tankInput.getFluid(),false);
+            var cold=lookup(tankInput.getFluid(),true);
+            if(hot==null || cold==null || hot.heatFrom()<=cold.heatFrom())return 0;
+            long count=Math.min(RATES[middleCount-1],Math.min(tankInput.getStorage().getAmount(),endSection.tankInput.getStorage().getAmount()));
+            count=Math.min(count,room(tankOutput,hot.out()));
+            count=Math.min(count,room(endSection.tankOutput,cold.out()));
+            if(count<=0)return 0;
+            try(Transaction tx=Transaction.openOuter()) {
+                if(tankInput.getStorage().extract(cold.in().getFluidVariant(),count,tx)!=count
+                    || endSection.tankInput.getStorage().extract(hot.in().getFluidVariant(),count,tx)!=count
+                    || !put(tankOutput,hot.out(),count,tx) || !put(endSection.tankOutput,cold.out(),count,tx))return 0;
+                if(commit)tx.commit();return count;
             }
         }
-
-        @Override
-        void writePayload(int id, PacketBufferBC buffer, Side side) {
-            super.writePayload(id, buffer, side);
-            if (side == Side.SERVER) {
-                if (id == NET_ID_CHANGE_SECTION) {
-                    buffer.writeByte(middleCount);
-                } else if (id == NET_ID_STATE) {
-                    buffer.writeEnumValue(progressState);
-                }
-            }
+        private static long room(Tank tank,FluidStackBC output) {
+            if(output==null)return Long.MAX_VALUE;
+            var storage=tank.getStorage();
+            return storage.isResourceBlank() || storage.getResource().equals(output.getFluidVariant())?storage.getCapacity()-storage.getAmount():0;
         }
-
-        public ExchangeSectionEnd getEndSection() {
-            return endSection;
+        private static boolean put(Tank tank,FluidStackBC output,long count,Transaction tx) {
+            return output==null || tank.getStorage().insert(output.getFluidVariant(),count,tx)==count;
         }
-
-        public EnumProgressState getProgressState() {
-            return progressState;
-        }
-
-        public double getProgress(float partialTicks) {
-            return MathUtil.interp(partialTicks, progressLast, progress) / 120.0;
-        }
-
-        private boolean isHeatant(FluidStack fluid) {
-            return BuildcraftRecipeRegistry.refineryRecipes.getHeatableRegistry().getRecipeForInput(fluid) != null;
-        }
-
-        private IFluidHandler getTankForSide(EnumFacing side) {
-            EnumFacing thisFacing = getTile().getFacing();
-            if (thisFacing == null || side != thisFacing.rotateY()) {
-                return null;
-            }
-            return tankOutput;
-        }
-
-        @Override
-        void tick() {
-            super.tick();
-
-            updateProgress();
-            if (getTile().world.isRemote) {
-                spawnParticles();
-                return;
-            }
-            if (endSection != null) {
-                craft();
-            } else if (progressState != EnumProgressState.OFF) {
-                progressState = EnumProgressState.STOPPING;
-            }
-            output();
-            if (progressState != lastSentState) {
-                lastSentState = progressState;
-                getTile().sendNetworkUpdate(NET_ID_STATE);
-            }
-        }
-
-        private void updateProgress() {
-            progressLast = progress;
-            switch (progressState) {
-                case STOPPING: {
-                    progress--;
-                    if (progress <= 0) {
-                        progress = 0;
-                        progressState = EnumProgressState.OFF;
-                    }
-                    return;
-                }
-                case PREPARING:
-                case RUNNING: {
-                    int lag = 120;
-                    progress++;
-                    if (progress >= lag) {
-                        progress = lag;
-                        progressState = EnumProgressState.RUNNING;
-                    }
-                    return;
-                }
-                default: {
-                    return;
-                }
-            }
-        }
-
-        private void craft() {
-            Tank c_in = endSection.tankInput;
-            Tank c_out = tankOutput;
-            Tank h_in = tankInput;
-            Tank h_out = endSection.tankOutput;
-            IRefineryRecipeManager reg = BuildcraftRecipeRegistry.refineryRecipes;
-            ICoolableRecipe c_recipe = reg.getCoolableRegistry().getRecipeForInput(c_in.getFluid());
-            IHeatableRecipe h_recipe = reg.getHeatableRegistry().getRecipeForInput(h_in.getFluid());
-            if (h_recipe == null || c_recipe == null) {
-                progressState = EnumProgressState.STOPPING;
-                return;
-            }
-            if (c_recipe.heatFrom() <= h_recipe.heatFrom()) {
-                progressState = EnumProgressState.STOPPING;
-                return;
-            }
-            int c_diff = c_recipe.heatFrom() - c_recipe.heatTo();
-            int h_diff = h_recipe.heatTo() - h_recipe.heatFrom();
-            if (h_diff < 1 || c_diff < 1) {
-                throw new IllegalStateException("Invalid recipe " + c_recipe + ", " + h_recipe);
-            }
-
-            // Find the minimum common amount that we can process from each tank up to `max_amount`
-            // min_common_multiplier == 0 indicates that we can no longer process (tanks full/empty)
-            int max_amount = FLUID_MULT[middleCount - 1];
-            FluidStack c_in_f = setAmount(c_recipe.in(), max_amount);
-            FluidStack c_out_f = setAmount(c_recipe.out(), max_amount);
-            FluidStack h_in_f = setAmount(h_recipe.in(), max_amount);
-            FluidStack h_out_f = setAmount(h_recipe.out(), max_amount);
-
-            // fluid == null => the fluid is consumed in the process (e.g. water, lava)
-            int c_out_amount = c_out_f == null ? max_amount : c_out.fillInternal(c_out_f, false);
-            int h_out_amount = h_out_f == null ? max_amount : h_out.fillInternal(h_out_f, false);
-
-            int c_in_amount = drainableAmount(c_in, c_in_f);
-            int h_in_amount = drainableAmount(h_in, h_in_f);
-
-            final int min_common_multiplier
-                = Math.min(Math.min(Math.min(c_out_amount, h_out_amount), c_in_amount), h_in_amount);
-
-            if (min_common_multiplier > 0) {
-                c_in_f = setAmount(c_recipe.in(), min_common_multiplier);
-                c_out_f = setAmount(c_recipe.out(), min_common_multiplier);
-                h_in_f = setAmount(h_recipe.in(), min_common_multiplier);
-                h_out_f = setAmount(h_recipe.out(), min_common_multiplier);
-
-                if (progressState == EnumProgressState.OFF) {
-                    progressState = EnumProgressState.PREPARING;
-                } else if (progressState == EnumProgressState.RUNNING) {
-                    fill(c_out, c_out_f);
-                    drain(c_in, c_in_f);
-
-                    fill(h_out, h_out_f);
-                    drain(h_in, h_in_f);
-                }
+        private void tick(boolean valid) {
+            progressLast=progress;EnumProgressState before=progressState;
+            if(!valid || exchange(false)==0) {
+                progress=Math.max(0,progress-1);progressState=progress==0?EnumProgressState.OFF:EnumProgressState.STOPPING;
+            } else if(progressState==EnumProgressState.OFF) {
+                progressState=EnumProgressState.PREPARING;
             } else {
-                progressState = EnumProgressState.STOPPING;
+                progress=Math.min(WARMUP_TICKS,progress+1);
+                progressState=progress==WARMUP_TICKS?EnumProgressState.RUNNING:EnumProgressState.PREPARING;
+                if(progressState==EnumProgressState.RUNNING && exchange(true)>0)
+                    AdvancementUtil.unlockAdvancement((ServerWorld)getTile().world,getTile().getOwner().getId(),
+                        new Identifier("buildcraftfactory","heat_exchange"));
             }
+            if(progress!=progressLast || before!=progressState) {getTile().changed=true;getTile().markDirty();}
         }
-
-        private void spawnParticles() {
-            if (progressState == EnumProgressState.RUNNING) {
-                ExchangeSectionEnd end = endSection;
-                if (end == null) {
-                    return;
-                }
-                Vec3d from = VecUtil.convertCenter(getTile().getPos());
-                FluidStack c_in_f = end.smoothedTankInput.getFluidForRender();
-                if (c_in_f != null && c_in_f.getFluid() == FluidRegistry.LAVA) {
-                    EnumFacing facing = getTile().getFacing();
-                    if (facing != null) {
-                        spewForth(from, facing.rotateY(), EnumParticleTypes.SMOKE_LARGE);
-                    }
-                }
-
-                FluidStack h_in_f = smoothedTankInput.getFluidForRender();
-                from = VecUtil.convertCenter(end.getTile().getPos());
-                if (h_in_f != null && h_in_f.getFluid() == FluidRegistry.WATER) {
-                    EnumFacing dir = EnumFacing.UP;
-                    spewForth(from, dir, EnumParticleTypes.CLOUD);
-                }
-            }
-        }
-
-        private void spewForth(Vec3d from, EnumFacing dir, EnumParticleTypes particle) {
-            Vec3d vecDir = new Vec3d(dir.getDirectionVec());
-            from = from.add(vecDir);
-
-            double x = from.x;
-            double y = from.y;
-            double z = from.z;
-
-            Vec3d motion = VecUtil.scale(vecDir, 0.4);
-            int particleCount = Minecraft.getMinecraft().gameSettings.particleSetting;
-            World w = getTile().getWorld();
-            if (particleCount == 2 || w == null) {
-                return;
-            }
-            particleCount = particleCount == 0 ? 5 : 2;
-            for (int i = 0; i < particleCount; i++) {
-                double dx = motion.x + (Math.random() - 0.5) * 0.1;
-                double dy = motion.y + (Math.random() - 0.5) * 0.1;
-                double dz = motion.z + (Math.random() - 0.5) * 0.1;
-                double interp = i / (double) particleCount;
-                x -= dx * interp;
-                y -= dy * interp;
-                z -= dz * interp;
-
-                w.spawnParticle(particle, x, y, z, dx, dy, dz);
-            }
-        }
-
-        private void output() {
-            IFluidHandler thisOut = getFluidAutoOutputTarget();
-            FluidUtilBC.move(tankOutput, thisOut, 1000);
-
-            if (endSection != null) {
-                IFluidHandler endOut = endSection.getFluidAutoOutputTarget();
-                FluidUtilBC.move(endSection.tankOutput, endOut, 1000);
-            }
-        }
-
-        private static FluidStack setAmount(FluidStack fluid, int mult) {
-            if (fluid == null) {
-                return null;
-            }
-            return new FluidStack(fluid, mult);
-        }
-
-        private static int drainableAmount(Tank t, FluidStack fluid) {
-            FluidStack f2 = t.drainInternal(fluid, false);
-            return f2 == null ? 0 : f2.amount;
-        }
-
-        private static void fill(Tank t, FluidStack fluid) {
-            if (fluid == null) {
-                return;
-            }
-            int a = t.fillInternal(fluid, true);
-            if (a != fluid.amount) {
-                String err = "Buggy transition! Failed to fill " + fluid.getFluid();
-                throw new IllegalStateException(err + " x " + fluid.amount + " into " + t);
-            }
-        }
-
-        private static void drain(Tank t, FluidStack fluid) {
-            FluidStack f2 = t.drainInternal(fluid, true);
-            if (f2 == null || f2.amount != fluid.amount) {
-                String err = "Buggy transition! Failed to drain " + fluid.getFluid();
-                throw new IllegalStateException(err + " x " + fluid.amount + " from " + t);
-            }
-        }
-
-        @Nullable
-        private IFluidHandler getFluidAutoOutputTarget() {
-            EnumFacing facing = getTile().getFacing();
-            if (facing == null) {
-                return null;
-            }
-            TileEntity neighbour = getTile().getNeighbourTile(facing.rotateY());
-            if (neighbour == null) {
-                return null;
-            }
-            return neighbour.getCapability(CapUtil.CAP_FLUIDS, facing.rotateYCCW());
-        }
-
-        @Override
-        void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
-            super.getDebugInfo(left, right, side);
-            left.add("progress = " + progress);
-            left.add("state = " + progressState);
-            left.add("has_end = " + (endSection != null));
-            // left.add("heatProvided = " + heatProvided);
-            // left.add("coolingProvided = " + coolingProvided);
+        private void animate() {
+            progressLast=progress;
+            if(progressState==EnumProgressState.PREPARING)progress=Math.min(WARMUP_TICKS,progress+1);
+            if(progressState==EnumProgressState.STOPPING)progress=Math.max(0,progress-1);
         }
     }
-
-    public static class ExchangeSectionEnd extends ExchangeSection {
-
-        {
-            tankInput.setFilter(this::isCoolant);
-            caps.addCapabilityInstance(CapUtil.CAP_FLUIDS, tankOutput, EnumPipePart.UP);
-            caps.addCapability(CapUtil.CAP_FLUIDS, this::getTankForSide, EnumPipePart.HORIZONTALS);
+    private static IHeatExchangerRecipe lookup(FluidStackBC fluid,boolean heating) {
+        var manager=BuildcraftRecipeRegistry.refineryRecipes;
+        if(manager==null || fluid==null || fluid.isEmpty())return null;
+        IHeatExchangerRecipe recipe=heating?manager.getHeatableRegistry().getRecipeForInput(fluid):manager.getCoolableRegistry().getRecipeForInput(fluid);
+        if(recipe==null || recipe.in()==null || recipe.in().isEmpty() || recipe.out()!=null && recipe.out().isEmpty())return null;
+        return (heating?recipe.heatTo()>recipe.heatFrom():recipe.heatFrom()>recipe.heatTo())?recipe:null;
+    }
+    public static final class ExchangeTank extends Tank {
+        private TileHeatExchange owner;
+        private final boolean output;
+        private FluidStackBC visible=FluidStackBC.EMPTY;
+        ExchangeTank(String name,TileHeatExchange tile,boolean output) {super(name,2000,tile);this.owner=tile;this.output=output;}
+        private void attach(TileHeatExchange owner) {this.owner=owner;this.tile=owner;}
+        @Override protected void onContentsChanged() {super.onContentsChanged();owner.changed=true;}
+        @Override public long insert(FluidVariant variant,long max,TransactionContext tx) {
+            StoragePreconditions.notBlankNotNegative(variant,max);return output?0:super.insert(variant,max,tx);
         }
-
-        ExchangeSectionEnd(TileHeatExchange tile) {
-            super(tile);
-        }
-
-        ExchangeSectionEnd(TileHeatExchange tile, NBTTagCompound nbt) {
-            super(tile, nbt);
-        }
-
-        private boolean isCoolant(FluidStack fluid) {
-            return BuildcraftRecipeRegistry.refineryRecipes.getCoolableRegistry().getRecipeForInput(fluid) != null;
-        }
-
-        private IFluidHandler getTankForSide(EnumFacing side) {
-            EnumFacing thisFacing = getTile().getFacing();
-            if (thisFacing == null || side != thisFacing.rotateYCCW()) {
-                return null;
+        @Override public boolean supportsInsertion() {return !output && super.supportsInsertion();}
+        @Override public FluidStackBC getFluidForRender() {return visible.isEmpty()?null:visible;}
+        @Override public int getClientAmount() {return (int)visible.getAmountMB();}
+    }
+    @Override public void writePayload(int id,PacketBufferBC buffer,NetSide side) {
+        super.writePayload(id,buffer,side);
+        if(side==NetSide.SERVER && (id==NET_RENDER_DATA || id==NET_GUI_TICK)) {
+            buffer.writeBoolean(formed);buffer.writeByte(Math.min(13,structureSize));
+            buffer.writeBoolean(section!=null);
+            if(section!=null) {
+                buffer.writeBoolean(section instanceof ExchangeSectionStart);
+                for(Tank tank:List.of(section.tankInput,section.tankOutput)) {
+                    tank.getStorage().getResource().toPacket(buffer);buffer.writeLong(tank.getStorage().getAmount());
+                }
+                if(section instanceof ExchangeSectionStart start) {
+                    buffer.writeByte(start.middleCount);buffer.writeByte(start.progress);buffer.writeByte(start.progressState.ordinal());
+                }
             }
-            return tankInput;
-        }
-
-        @Override
-        NBTTagCompound writeToNbt() {
-            NBTTagCompound nbt = super.writeToNbt();
-            nbt.setBoolean("start", false);
-            return nbt;
-        }
-
-        @Nullable
-        IFluidHandler getFluidAutoOutputTarget() {
-            TileEntity neighbour = getTile().getNeighbourTile(EnumFacing.UP);
-            if (neighbour == null) {
-                return null;
-            }
-            return neighbour.getCapability(CapUtil.CAP_FLUIDS, EnumFacing.DOWN);
         }
     }
-
-    public enum EnumProgressState {
-        /** Progress is at 0, not moving. */
-        OFF,
-        /** Progress is increasing from 0 to max */
-        PREPARING,
-        /** progress stays at max */
-        RUNNING,
-        /** Progress is decreasing from max to 0. */
-        STOPPING;
+    @Override public void readPayload(int id,PacketBufferBC buffer,NetSide side,Object ctx) throws IOException {
+        super.readPayload(id,buffer,side,ctx);
+        if(side==NetSide.CLIENT && (id==NET_RENDER_DATA || id==NET_GUI_TICK)) {
+            boolean active=buffer.readBoolean();int size=buffer.readUnsignedByte();
+            if(size>13 || active && (size<3 || size>5))throw new IOException("Invalid heat exchanger structure");
+            ExchangeSection value=null;
+            if(buffer.readBoolean()) {
+                boolean start=buffer.readBoolean();
+                FluidStackBC[] fluids=new FluidStackBC[2];
+                for(int i=0;i<2;i++) {
+                    FluidVariant fluid=FluidVariant.fromPacket(buffer);long amount=buffer.readLong();
+                    if(amount<0 || amount>2*FluidConstants.BUCKET || fluid.isBlank()!=(amount==0))throw new IOException("Invalid heat exchanger tank");
+                    fluids[i]=FluidStackBC.of(fluid,amount);
+                }
+                if(start) {
+                    int middles=buffer.readUnsignedByte(),progress=buffer.readUnsignedByte(),state=buffer.readUnsignedByte();
+                    if(middles>3 || progress>WARMUP_TICKS || state>=EnumProgressState.values().length
+                        || active && middles!=size-2)throw new IOException("Invalid heat exchanger progress");
+                    var first=new ExchangeSectionStart(this);first.middleCount=middles;first.progress=first.progressLast=progress;
+                    first.progressState=EnumProgressState.values()[state];value=first;
+                } else value=new ExchangeSectionEnd(this);
+                value.tankInput.visible=fluids[0];value.tankOutput.visible=fluids[1];
+            }
+            formed=active;structureSize=size;section=value;
+        }
+    }
+    @Override public void getDebugInfo(List<String> left,List<String> right,Direction side) {
+        left.add("formed = "+formed+"; blocks = "+structureSize);
+        if(section!=null) {
+            left.add("section = "+(section instanceof ExchangeSectionStart?"start":"end"));
+            left.add("input = "+section.tankInput.getDebugString());left.add("output = "+section.tankOutput.getDebugString());
+            if(section instanceof ExchangeSectionStart start)left.add("warmup = "+start.progress+"; state = "+start.progressState);
+        }
     }
 }

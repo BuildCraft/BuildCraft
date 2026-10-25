@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "package": "buildcraft.lib.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "buildcraft-refmap.json",
+  "mixins": ["SchematicItemStackMixin", "ServerPlayerInteractionManagerMixin", "WorldMachineUpdateMixin", "QuarryCollisionMixin", "OilBiomeParametersMixin", "OilBiomeSurfaceMixin", "FacadeRecipeManagerMixin", "FacadeExplosionMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

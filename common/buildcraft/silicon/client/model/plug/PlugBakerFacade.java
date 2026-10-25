@@ -15,52 +15,51 @@ import java.util.stream.Stream;
 
 import org.apache.commons.lang3.tuple.Pair;
 
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.block.model.BakedQuad;
-import net.minecraft.client.renderer.block.model.IBakedModel;
-import net.minecraft.util.BlockRenderLayer;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.Rotation;
+import net.minecraft.block.BlockState;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.render.model.BakedModel;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.BlockRotation;
 import net.minecraft.util.math.Vec3d;
-
-import net.minecraftforge.client.ForgeHooksClient;
-import net.minecraftforge.client.MinecraftForgeClient;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
-import buildcraft.api.BCModules;
-import buildcraft.api.transport.pluggable.IPluggableStaticBaker;
 
 import buildcraft.lib.client.model.MutableQuad;
 import buildcraft.lib.client.model.MutableVertex;
 import buildcraft.lib.misc.VecUtil;
 
 import buildcraft.silicon.client.model.key.KeyPlugFacade;
-import buildcraft.silicon.plug.PluggableFacade;
-import buildcraft.transport.BCTransportModels;
-import buildcraft.transport.client.model.key.KeyPlugBlocker;
 
-@SideOnly(Side.CLIENT)
-public enum PlugBakerFacade implements IPluggableStaticBaker<KeyPlugFacade> {
+public enum PlugBakerFacade {
     INSTANCE;
 
+    private void interpolateUv(MutableVertex target,Vec3d pos,List<MutableVertex> source,Direction.Axis axis){
+        int a=axis==Direction.Axis.X?1:0,b=axis==Direction.Axis.Z?1:2;
+        MutableVertex origin=source.get(0),one=source.get(1),two=source.get(3);
+        double ox=coord(origin,a),oy=coord(origin,b),dx=coord(one,a)-ox,dy=coord(one,b)-oy,
+            ex=coord(two,a)-ox,ey=coord(two,b)-oy,det=dx*ey-dy*ex;
+        if(Math.abs(det)<1e-10)return;
+        double x=(a==0?pos.x:a==1?pos.y:pos.z)-ox,y=(b==0?pos.x:b==1?pos.y:pos.z)-oy;
+        double u=(x*ey-y*ex)/det,v=(dx*y-dy*x)/det;
+        target.texf((float)(origin.tex_u+u*(one.tex_u-origin.tex_u)+v*(two.tex_u-origin.tex_u)),
+            (float)(origin.tex_v+u*(one.tex_v-origin.tex_v)+v*(two.tex_v-origin.tex_v)));
+    }
+    private double coord(MutableVertex vertex,int axis){return axis==0?vertex.position_x:axis==1?vertex.position_y:vertex.position_z;}
+
     private int getVertexIndex(List<Vec3d> positions,
-                               EnumFacing.Axis axis,
+                               Direction.Axis axis,
                                boolean minOrMax1, boolean minOrMax2) {
-        EnumFacing.Axis axis1, axis2;
+        Direction.Axis axis1, axis2;
         switch (axis) {
             case X:
-                axis1 = EnumFacing.Axis.Y;
-                axis2 = EnumFacing.Axis.Z;
+                axis1 = Direction.Axis.Y;
+                axis2 = Direction.Axis.Z;
                 break;
             case Y:
-                axis1 = EnumFacing.Axis.X;
-                axis2 = EnumFacing.Axis.Z;
+                axis1 = Direction.Axis.X;
+                axis2 = Direction.Axis.Z;
                 break;
             case Z:
-                axis1 = EnumFacing.Axis.X;
-                axis2 = EnumFacing.Axis.Y;
+                axis1 = Direction.Axis.X;
+                axis2 = Direction.Axis.Y;
                 break;
             default:
                 throw new IllegalArgumentException();
@@ -83,14 +82,15 @@ public enum PlugBakerFacade implements IPluggableStaticBaker<KeyPlugFacade> {
     }
 
     @SuppressWarnings("SuspiciousNameCombination")
-    private List<MutableQuad> getTransformedQuads(IBlockState state,
-                                                  IBakedModel model,
-                                                  EnumFacing side,
+    private List<MutableQuad> getTransformedQuads(BlockState state,
+                                                  BakedModel model,
+                                                  Direction side,
                                                   Vec3d pos0, Vec3d pos1, Vec3d pos2, Vec3d pos3) {
-        return model.getQuads(state, side, 0).stream()
+        return Stream.concat(model.getQuads(state, side, net.minecraft.util.math.random.Random.create(0)).stream(),
+            model.getQuads(state, null, net.minecraft.util.math.random.Random.create(0)).stream().filter(q->q.getFace()==side))
             .map(quad -> {
                 MutableQuad mutableQuad = new MutableQuad().fromBakedItem(quad);
-                boolean positive = side.getAxisDirection() == EnumFacing.AxisDirection.POSITIVE;
+                boolean positive = side.getDirection() == Direction.AxisDirection.POSITIVE;
                 Function<Vec3d, Vec3d> transformPosition = pos -> {
                     switch (side.getAxis()) {
                         case X:
@@ -130,10 +130,7 @@ public enum PlugBakerFacade implements IPluggableStaticBaker<KeyPlugFacade> {
                 List<Vec3d> vertexesPoses = vertexes.stream()
                     .map(vertex -> new Vec3d(vertex.position_x, vertex.position_y, vertex.position_z))
                     .collect(Collectors.toList());
-                double minU = vertexes.stream().mapToDouble(vertex -> vertex.tex_u).min().orElse(0);
-                double minV = vertexes.stream().mapToDouble(vertex -> vertex.tex_v).min().orElse(0);
-                double maxU = vertexes.stream().mapToDouble(vertex -> vertex.tex_u).max().orElse(0);
-                double maxV = vertexes.stream().mapToDouble(vertex -> vertex.tex_v).max().orElse(0);
+                var source=vertexes.stream().map(v->new MutableVertex().copyFrom(v)).collect(Collectors.toList());
                 Stream.of(
                     Pair.of(false, false),
                     Pair.of(false, true),
@@ -147,26 +144,7 @@ public enum PlugBakerFacade implements IPluggableStaticBaker<KeyPlugFacade> {
                         getVertexIndex(vertexesPoses, side.getAxis(), minOrMaxPair.getLeft(), minOrMaxPair.getRight())
                     );
                     vertex.positiond(newPos.x, newPos.y, newPos.z);
-                    switch (side.getAxis()) {
-                        case X:
-                            vertex.texf(
-                                (float) (minU + (maxU - minU) * (positive ? (1 - newPos.z) : newPos.z)),
-                                (float) (minV + (maxV - minV) * (1 - newPos.y))
-                            );
-                            break;
-                        case Y:
-                            vertex.texf(
-                                (float) (minU + (maxU - minU) * newPos.x),
-                                (float) (minV + (maxV - minV) * (positive ? newPos.z : (1 - newPos.z)))
-                            );
-                            break;
-                        case Z:
-                            vertex.texf(
-                                (float) (minU + (maxU - minU) * (positive ? newPos.x : (1 - newPos.x))),
-                                (float) (minV + (maxV - minV) * (1 - newPos.y))
-                            );
-                            break;
-                    }
+                    interpolateUv(vertex,newPos,source,side.getAxis());
                 });
                 return mutableQuad;
             })
@@ -174,7 +152,7 @@ public enum PlugBakerFacade implements IPluggableStaticBaker<KeyPlugFacade> {
     }
 
     @SuppressWarnings("SuspiciousNameCombination")
-    private Vec3d rotate(Vec3d vec, Rotation rotation) {
+    private Vec3d rotate(Vec3d vec, BlockRotation rotation) {
         switch (rotation) {
             case NONE:
                 return new Vec3d(vec.x, vec.y, vec.z);
@@ -189,10 +167,10 @@ public enum PlugBakerFacade implements IPluggableStaticBaker<KeyPlugFacade> {
     }
 
     private void addRotatedQuads(List<MutableQuad> quads,
-                                 IBlockState state,
-                                 IBakedModel model,
-                                 EnumFacing side,
-                                 Rotation rotation,
+                                 BlockState state,
+                                 BakedModel model,
+                                 Direction side,
+                                 BlockRotation rotation,
                                  Vec3d pos0, Vec3d pos1, Vec3d pos2, Vec3d pos3) {
         quads.addAll(getTransformedQuads(
             state, model, side,
@@ -204,11 +182,9 @@ public enum PlugBakerFacade implements IPluggableStaticBaker<KeyPlugFacade> {
     }
 
     public List<MutableQuad> bakeForKey(KeyPlugFacade key) {
-        IBakedModel model = Minecraft.getMinecraft().getBlockRendererDispatcher().getModelForState(key.state);
-        BlockRenderLayer renderLayer = MinecraftForgeClient.getRenderLayer();
-        ForgeHooksClient.setRenderLayer(null);
+        BakedModel model = MinecraftClient.getInstance().getBlockRenderManager().getModel(key.state);
         List<MutableQuad> quads = new ArrayList<>();
-        int pS = PluggableFacade.SIZE;
+        int pS = 2;
         int nS = 16 - pS;
         if (!key.isHollow) {
             quads.addAll(getTransformedQuads(
@@ -226,7 +202,7 @@ public enum PlugBakerFacade implements IPluggableStaticBaker<KeyPlugFacade> {
                 new Vec3d(pS / 16D, pS / 16D, nS / 16D)
             ));
         }
-        for (Rotation rotation : Rotation.values()) {
+        for (BlockRotation rotation : BlockRotation.values()) {
             if (key.isHollow) {
                 addRotatedQuads(
                         quads, key.state, model, key.side, rotation,
@@ -254,12 +230,12 @@ public enum PlugBakerFacade implements IPluggableStaticBaker<KeyPlugFacade> {
             }
         }
         if (key.isHollow) {
-            for (EnumFacing facing : EnumFacing.VALUES) {
+            for (Direction facing : Direction.values()) {
                 if (facing.getAxis() != key.side.getAxis()) {
-                    boolean positive = key.side.getAxisDirection() == EnumFacing.AxisDirection.POSITIVE;
-                    if (key.side.getAxis() == EnumFacing.Axis.Z && facing.getAxis() == EnumFacing.Axis.X ||
-                        key.side.getAxis() == EnumFacing.Axis.X && facing.getAxis() == EnumFacing.Axis.Y ||
-                        key.side.getAxis() == EnumFacing.Axis.Y && facing.getAxis() == EnumFacing.Axis.Z) {
+                    boolean positive = key.side.getDirection() == Direction.AxisDirection.POSITIVE;
+                    if (key.side.getAxis() == Direction.Axis.Z && facing.getAxis() == Direction.Axis.X ||
+                        key.side.getAxis() == Direction.Axis.X && facing.getAxis() == Direction.Axis.Y ||
+                        key.side.getAxis() == Direction.Axis.Y && facing.getAxis() == Direction.Axis.Z) {
                         quads.addAll(getTransformedQuads(
                             key.state, model, facing,
                             new Vec3d(positive ? 16 / 16D : pS / 16D, 4 / 16D, 12.003 / 16D),
@@ -279,32 +255,10 @@ public enum PlugBakerFacade implements IPluggableStaticBaker<KeyPlugFacade> {
                 }
             }
         }
-        ForgeHooksClient.setRenderLayer(renderLayer);
         for (MutableQuad quad : quads) {
-            int tint = quad.getTint();
-            if (tint != -1) {
-                quad.setTint(tint * EnumFacing.VALUES.length + key.side.ordinal());
-            }
+            var normal=quad.getCalculatedNormal();
+            if(normal.lengthSquared()>0)quad.normalvf(normal.normalize());
         }
         return quads;
-    }
-
-    @Override
-    public List<BakedQuad> bake(KeyPlugFacade key) {
-        List<MutableQuad> mutableQuads = bakeForKey(key);
-        List<BakedQuad> baked = new ArrayList<>();
-        for (MutableQuad quad : mutableQuads) {
-            baked.add(quad.toBakedItem());
-        }
-        if (BCModules.TRANSPORT.isLoaded() && key.state.isFullBlock() && !key.isHollow) {
-            baked.addAll(TransportCompat.bakeBlocker(key.side));
-        }
-        return baked;
-    }
-
-    static final class TransportCompat {
-        static List<BakedQuad> bakeBlocker(EnumFacing side) {
-            return BCTransportModels.BAKER_PLUG_BLOCKER.bake(new KeyPlugBlocker(side));
-        }
     }
 }

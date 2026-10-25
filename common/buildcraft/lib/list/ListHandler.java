@@ -3,119 +3,55 @@
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
  */
-
 package buildcraft.lib.list;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-
 import javax.annotation.Nonnull;
-
-import net.minecraft.creativetab.CreativeTabs;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.nbt.NBTTagList;
-import net.minecraft.util.NonNullList;
-
-import net.minecraftforge.fml.common.registry.ForgeRegistries;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.nbt.NbtElement;
+import net.minecraft.nbt.NbtList;
+import net.minecraft.registry.Registries;
+import net.minecraft.util.collection.DefaultedList;
 import buildcraft.api.lists.ListMatchHandler;
-import buildcraft.api.lists.ListMatchHandler.Type;
 import buildcraft.api.lists.ListRegistry;
-
-import buildcraft.lib.misc.NBTUtilBC;
-import buildcraft.lib.misc.StackUtil;
 
 public final class ListHandler {
     public static final int WIDTH = 9;
     public static final int HEIGHT = 2;
 
     public static class Line {
-        public final NonNullList<ItemStack> stacks;
+        public final DefaultedList<ItemStack> stacks = DefaultedList.ofSize(WIDTH, ItemStack.EMPTY);
         public boolean precise, byType, byMaterial;
 
-        public Line() {
-            stacks = NonNullList.withSize(WIDTH, StackUtil.EMPTY);
-        }
-
-        /** Checks to see if this line is completely blank, and no data would be lost if this line was not saved. */
-        public boolean isDefault() {
-            if (precise || byType || byMaterial) return false;
-            return !hasItems();
-        }
-
-        /** Checks to see if this line has any items */
-        public boolean hasItems() {
-            for (ItemStack stack : stacks) {
-                if (!stack.isEmpty()) return true;
-            }
-            return false;
-        }
-
-        public boolean isOneStackMode() {
-            return byType || byMaterial;
-        }
+        public boolean isDefault() { return !precise && !byType && !byMaterial && !hasItems(); }
+        public boolean hasItems() { return stacks.stream().anyMatch(stack -> !stack.isEmpty()); }
+        public boolean isOneStackMode() { return byType || byMaterial; }
 
         public boolean getOption(int id) {
-            return id == 0 ? precise : (id == 1 ? byType : byMaterial);
+            return switch (id) {
+                case 0 -> precise;
+                case 1 -> byType;
+                case 2 -> byMaterial;
+                default -> throw new IllegalArgumentException("Unknown list option: " + id);
+            };
         }
 
         public void toggleOption(int id) {
-            if (!byType && !byMaterial && (id == 1 || id == 2)) {
-                for (int i = 1; i < stacks.size(); i++) {
-                    stacks.set(i, StackUtil.EMPTY);
-                }
+            getOption(id); // Validate before changing anything.
+            if (!byType && !byMaterial && id != 0) {
+                for (int slot = 1; slot < WIDTH; slot++) stacks.set(slot, ItemStack.EMPTY);
             }
             switch (id) {
-                case 0:
-                    precise = !precise;
-                    break;
-                case 1:
-                    byType = !byType;
-                    break;
-                case 2:
-                    byMaterial = !byMaterial;
-                    break;
+                case 0 -> precise = !precise;
+                case 1 -> byType = !byType;
+                case 2 -> byMaterial = !byMaterial;
             }
-        }
-
-        public boolean matches(@Nonnull ItemStack target) {
-            if (byType || byMaterial) {
-                ItemStack compare = stacks.get(0);
-                if (compare.isEmpty()) {
-                    return false;
-                }
-
-                List<ListMatchHandler> handlers = ListRegistry.getHandlers();
-                ListMatchHandler.Type type = getSortingType();
-                boolean anyHandled = false;
-                for (ListMatchHandler h : handlers) {
-                    if (h.matches(type, compare, target, precise)) {
-                        return true;
-                    } else if (h.isValidSource(type, target)) {
-                        anyHandled = true;
-                    }
-                }
-                if (!anyHandled) {
-                    if (type == Type.TYPE && target.getHasSubtypes()) {
-                        return StackUtil.isMatchingItem(compare, target, false, false);
-                    }
-                }
-            } else {
-                for (ItemStack s : stacks) {
-                    if (s != null && StackUtil.isMatchingItem(s, target, true, precise)) {
-                        // If precise, re-check damage
-                        if (!precise || s.getItemDamage() == target.getItemDamage()) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
         }
 
         public ListMatchHandler.Type getSortingType() {
@@ -123,180 +59,126 @@ public final class ListHandler {
                 : ListMatchHandler.Type.MATERIAL;
         }
 
-        public static Line fromNBT(NBTTagCompound data) {
-            Line line = new Line();
-
-            if (data != null && data.hasKey("st")) {
-                NBTTagList l = data.getTagList("st", 10);
-                for (int i = 0; i < l.tagCount(); i++) {
-                    line.stacks.set(i, new ItemStack(l.getCompoundTagAt(i)));
+        public boolean matches(ItemStack target) {
+            if (target.isEmpty()) return false;
+            if (isOneStackMode()) {
+                ItemStack source = stacks.get(0);
+                if (source.isEmpty()) return false;
+                ListMatchHandler.Type type = getSortingType();
+                boolean handled = false;
+                for (ListMatchHandler handler : ListRegistry.getHandlers()) {
+                    if (!handler.isValidSource(type, source)) continue;
+                    handled = true;
+                    if (handler.matches(type, source, target, precise)) return true;
                 }
-
-                line.precise = data.getBoolean("Fp");
-                line.byType = data.getBoolean("Ft");
-                line.byMaterial = data.getBoolean("Fm");
+                return !handled && type == ListMatchHandler.Type.TYPE && sameItem(source, target, precise);
             }
+            return stacks.stream().anyMatch(source -> sameItem(source, target, precise));
+        }
 
+        private static boolean sameItem(ItemStack source, ItemStack target, boolean precise) {
+            return !source.isEmpty() && source.isOf(target.getItem())
+                && (!precise || ItemStack.canCombine(source, target));
+        }
+
+        public void setStack(int slot, ItemStack stack) {
+            if (slot < 0 || slot >= WIDTH) throw new IndexOutOfBoundsException(slot);
+            if (slot != 0 && isOneStackMode()) return;
+            ItemStack copy = stack.copy();
+            if (!copy.isEmpty()) copy.setCount(1);
+            stacks.set(slot, copy);
+        }
+
+        public ItemStack getStack(int slot) {
+            return slot < 0 || slot >= WIDTH ? ItemStack.EMPTY : stacks.get(slot);
+        }
+
+        public static Line fromNBT(NbtCompound data) {
+            Line line = new Line();
+            if (data == null) return line;
+            NbtList saved = data.getList("st", NbtElement.COMPOUND_TYPE);
+            for (int slot = 0; slot < Math.min(saved.size(), WIDTH); slot++) {
+                line.setStack(slot, ItemStack.fromNbt(saved.getCompound(slot)));
+            }
+            line.precise = data.getBoolean("Fp");
+            line.byType = data.getBoolean("Ft");
+            line.byMaterial = data.getBoolean("Fm");
             return line;
         }
 
-        public NBTTagCompound toNBT() {
-            NBTTagCompound data = new NBTTagCompound();
-            NBTTagList stackList = new NBTTagList();
-            for (ItemStack stack1 : stacks) {
-                NBTTagCompound stack = new NBTTagCompound();
-                if (stack1 != null) {
-                    stack1.writeToNBT(stack);
-                }
-                stackList.appendTag(stack);
-            }
-            data.setTag("st", stackList);
-            data.setBoolean("Fp", precise);
-            data.setBoolean("Ft", byType);
-            data.setBoolean("Fm", byMaterial);
+        public NbtCompound toNBT() {
+            NbtCompound data = new NbtCompound();
+            NbtList saved = new NbtList();
+            for (ItemStack stack : stacks) saved.add(stack.writeNbt(new NbtCompound()));
+            data.put("st", saved);
+            data.putBoolean("Fp", precise);
+            data.putBoolean("Ft", byType);
+            data.putBoolean("Fm", byMaterial);
             return data;
         }
 
-        public void setStack(int slotIndex, @Nonnull ItemStack stack) {
-            if (slotIndex == 0 || (!byType && !byMaterial)) {
-                if (stack.isEmpty()) {
-                    stacks.set(slotIndex, StackUtil.EMPTY);
-                } else {
-                    stack = stack.copy();
-                    stack.setCount(1);
-                    stacks.set(slotIndex, stack);
-                }
+        @Environment(EnvType.CLIENT)
+        public DefaultedList<ItemStack> getExamples() {
+            DefaultedList<ItemStack> examples = DefaultedList.of();
+            ItemStack source = stacks.get(0);
+            if (source.isEmpty()) return examples;
+            List<ListMatchHandler> search = new ArrayList<>();
+            for (ListMatchHandler handler : ListRegistry.getHandlers()) {
+                if (!handler.isValidSource(getSortingType(), source)) continue;
+                DefaultedList<ItemStack> custom = handler.getClientExamples(getSortingType(), source);
+                if (custom == null) search.add(handler);
+                else examples.addAll(custom);
             }
-        }
-
-        @Nonnull
-        public ItemStack getStack(int i) {
-            if (i < 0 || i >= stacks.size()) {
-                return StackUtil.EMPTY;
-            } else {
-                return stacks.get(i);
+            for (Item item : Registries.ITEM) {
+                ItemStack candidate = item.getDefaultStack();
+                if (!candidate.isEmpty() && search.stream().anyMatch(
+                    handler -> handler.matches(getSortingType(), source, candidate, false))) examples.add(candidate);
             }
-        }
-
-        @SideOnly(Side.CLIENT)
-        public NonNullList<ItemStack> getExamples() {
-            ItemStack firstStack = stacks.get(0);
-            if (firstStack.isEmpty()) {
-                return NonNullList.withSize(0, StackUtil.EMPTY);
-            }
-            NonNullList<ItemStack> stackList = NonNullList.create();
-            List<ListMatchHandler> handlers = ListRegistry.getHandlers();
-            List<ListMatchHandler> handlersCustom = new ArrayList<>();
-            ListMatchHandler.Type type = getSortingType();
-            for (ListMatchHandler h : handlers) {
-                if (h.isValidSource(type, firstStack)) {
-                    NonNullList<ItemStack> examples = h.getClientExamples(type, firstStack);
-                    if (examples != null) {
-                        stackList.addAll(examples);
-                    } else {
-                        handlersCustom.add(h);
-                    }
-                }
-            }
-            if (handlersCustom.size() > 0) {
-                for (Item i : ForgeRegistries.ITEMS) {
-                    NonNullList<ItemStack> examples = NonNullList.create();
-                    i.getSubItems(CreativeTabs.SEARCH, examples);
-                    for (ItemStack s : examples) {
-                        for (ListMatchHandler mh : handlersCustom) {
-                            if (mh.matches(type, firstStack, s, false)) {
-                                stackList.add(s);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            Collections.shuffle(stackList);
-            return stackList;
+            Collections.shuffle(examples);
+            return examples;
         }
     }
 
-    private ListHandler() {
-
-    }
-
-    public static boolean hasItems(@Nonnull ItemStack stack) {
-        if (!stack.hasTagCompound()) return false;
-        for (Line l : getLines(stack)) {
-            if (l.hasItems()) return true;
+    public static Line[] getLines(ItemStack stack) {
+        NbtCompound data = stack.getNbt();
+        NbtList saved = data != null && data.getBoolean("written")
+            ? data.getList("lines", NbtElement.COMPOUND_TYPE) : new NbtList();
+        Line[] lines = new Line[HEIGHT];
+        for (int row = 0; row < HEIGHT; row++) {
+            lines[row] = row < saved.size() ? Line.fromNBT(saved.getCompound(row)) : new Line();
         }
-        return false;
+        return lines;
     }
 
-    public static boolean isDefault(@Nonnull ItemStack stack) {
-        if (!stack.hasTagCompound()) return true;
-        for (Line l : getLines(stack)) {
-            if (!l.isDefault()) return false;
-        }
-        return true;
-    }
-
-    public static Line[] getLines(@Nonnull ItemStack item) {
-        NBTTagCompound data = NBTUtilBC.getItemData(item);
-        if (data.hasKey("written") && data.hasKey("lines")) {
-            NBTTagList list = data.getTagList("lines", 10);
-            Line[] lines = new Line[list.tagCount()];
-            for (int i = 0; i < lines.length; i++) {
-                lines[i] = Line.fromNBT(list.getCompoundTagAt(i));
-            }
-            return lines;
-        } else {
-            Line[] lines = new Line[HEIGHT];
-            for (int i = 0; i < lines.length; i++) {
-                lines[i] = new Line();
-            }
-            return lines;
+    public static void saveLines(ItemStack stack, Line[] lines) {
+        if (stack.isEmpty()) throw new IllegalArgumentException("Cannot write a list to an empty stack");
+        if (lines.length != HEIGHT) throw new IllegalArgumentException("A list must have " + HEIGHT + " rows");
+        boolean hasData = java.util.Arrays.stream(lines).anyMatch(line -> !line.isDefault());
+        if (hasData) {
+            NbtCompound data = stack.getOrCreateNbt();
+            data.putBoolean("written", true);
+            NbtList saved = new NbtList();
+            for (Line line : lines) saved.add(line.toNBT());
+            data.put("lines", saved);
+        } else if (stack.hasNbt()) {
+            NbtCompound data = stack.getNbt();
+            data.remove("written");
+            data.remove("lines");
+            if (data.isEmpty()) stack.setNbt(null);
         }
     }
 
-    public static void saveLines(@Nonnull ItemStack stackList, Line[] lines) {
-        boolean hasLine = false;
-
-        for (Line l : lines) {
-            if (!l.isDefault()) {
-                hasLine = true;
-                break;
-            }
-        }
-
-        if (hasLine) {
-            NBTTagCompound data = NBTUtilBC.getItemData(stackList);
-            data.setBoolean("written", true);
-            NBTTagList lineList = new NBTTagList();
-            for (Line saving : lines) {
-                lineList.appendTag(saving.toNBT());
-            }
-            data.setTag("lines", lineList);
-        } else if (stackList.hasTagCompound()) {
-            NBTTagCompound data = NBTUtilBC.getItemData(stackList);
-            // No non-default lines, we can remove the old NBT data
-            data.removeTag("written");
-            data.removeTag("lines");
-            if (data.hasNoTags()) {
-                // We can safely remove the
-                stackList.setTagCompound(null);
-            }
-        }
+    public static boolean hasItems(ItemStack stack) {
+        return java.util.Arrays.stream(getLines(stack)).anyMatch(Line::hasItems);
     }
 
-    public static boolean matches(@Nonnull ItemStack stackList, @Nonnull ItemStack item) {
-        NBTTagCompound data = NBTUtilBC.getItemData(stackList);
-        if (data.hasKey("written") && data.hasKey("lines")) {
-            NBTTagList list = data.getTagList("lines", 10);
-            for (int i = 0; i < list.tagCount(); i++) {
-                Line line = Line.fromNBT(list.getCompoundTagAt(i));
-                if (line.matches(item)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
+    public static boolean isDefault(ItemStack stack) {
+        return java.util.Arrays.stream(getLines(stack)).allMatch(Line::isDefault);
     }
+
+    public static boolean matches(@Nonnull ItemStack filter, @Nonnull ItemStack target) {
+        return java.util.Arrays.stream(getLines(filter)).anyMatch(line -> line.matches(target));
+    }
+
+    private ListHandler() {}
 }

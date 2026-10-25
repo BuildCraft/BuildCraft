@@ -1,117 +1,133 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0
+ * Native persistent quarry tickets. Remake by FelixMantra. */
 package buildcraft.lib.chunkload;
 
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.ChunkPos;
-import net.minecraft.world.World;
-
-import net.minecraftforge.common.ForgeChunkManager;
-
-import buildcraft.api.core.BCLog;
-
-import buildcraft.lib.BCLib;
+import java.lang.ref.WeakReference;
+import java.util.*;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.nbt.*;
+import net.minecraft.server.world.*;
+import net.minecraft.util.math.*;
+import net.minecraft.world.PersistentState;
 import buildcraft.lib.BCLibConfig;
-import buildcraft.lib.misc.NBTUtilBC;
-import buildcraft.lib.misc.data.WorldPos;
+import buildcraft.lib.chunkload.IChunkLoadingTile.LoadType;
 
-public class ChunkLoaderManager {
-    private static final Map<WorldPos, ForgeChunkManager.Ticket> TICKETS = new HashMap<>();
-
-    /**
-     * This should be called in {@link TileEntity#validate()}, if a tile entity might be able to load. A check is
-     * performed to see if the config allows it
-     */
-    public static <T extends TileEntity & IChunkLoadingTile> void loadChunksForTile(T tile) {
-        if (!canLoadFor(tile)) {
-            releaseChunksFor(tile);
-            return;
-        }
-        updateChunksFor(tile);
-    }
-
-    public static <T extends TileEntity & IChunkLoadingTile> void releaseChunksFor(T tile) {
-        ForgeChunkManager.releaseTicket(TICKETS.remove(new WorldPos(tile)));
-    }
-
-    private static <T extends TileEntity & IChunkLoadingTile> void updateChunksFor(T tile) {
-        WorldPos wPos = new WorldPos(tile);
-        ForgeChunkManager.Ticket ticket = TICKETS.get(wPos);
-        if (ticket == null) {
-            ticket = ForgeChunkManager.requestTicket(
-                BCLib.INSTANCE,
-                tile.getWorld(),
-                ForgeChunkManager.Type.NORMAL
-            );
-            if (ticket == null) {
-                BCLog.logger.warn("[lib.chunkloading] Failed to chunkload " + tile.getClass().getName() + " at " + tile.getPos());
-                return;
+/** Independent native tickets never add/remove the administrator's vanilla forced chunks. */
+public final class ChunkLoaderManager {
+    private static final String SAVE_ID="buildcraft_chunk_loaders";
+    private static final ChunkTicketType<BlockPos> TICKET=ChunkTicketType.create("buildcraft_machine",Comparator.comparingLong(BlockPos::asLong));
+    private static final Map<ServerWorld,State> WORLDS=new WeakHashMap<>();
+    private static boolean registered;
+    private record Lease(WeakReference<BlockEntity> tile,Set<ChunkPos> chunks) {}
+    public static final class State extends PersistentState {
+        private final Map<BlockPos,LoadType> saved=new HashMap<>();
+        private final Map<BlockPos,Lease> active=new HashMap<>();
+        private final Set<BlockPos> pending=new HashSet<>();
+        private BCLibConfig.ChunkLoaderLevel level;
+        private int startupTicks;
+        private static State read(NbtCompound nbt) {
+            var state=new State();
+            for(var element:nbt.getList("loaders",NbtElement.COMPOUND_TYPE)) {
+                var entry=(NbtCompound)element;int type=entry.getByte("type");
+                if(type>=0 && type<LoadType.values().length)state.saved.put(BlockPos.fromLong(entry.getLong("pos")),LoadType.values()[type]);
             }
-            ticket.getModData().setTag("location", NBTUtilBC.writeBlockPos(tile.getPos()));
-            TICKETS.put(wPos, ticket);
+            return state;
         }
-        Set<ChunkPos> chunks = getChunksToLoad(tile);
-        for (ChunkPos pos : ticket.getChunkList()) {
-            if (!chunks.contains(pos)) {
-                ForgeChunkManager.unforceChunk(ticket, pos);
-            }
-        }
-        for (ChunkPos pos : chunks) {
-            if (!ticket.getChunkList().contains(pos)) {
-                ForgeChunkManager.forceChunk(ticket, pos);
-            }
+        @Override public NbtCompound writeNbt(NbtCompound nbt) {
+            var list=new NbtList();
+            for(var entry:saved.entrySet()) {var tag=new NbtCompound();tag.putLong("pos",entry.getKey().asLong());tag.putByte("type",(byte)entry.getValue().ordinal());list.add(tag);}
+            nbt.put("loaders",list);return nbt;
         }
     }
-
-    public static <T extends TileEntity & IChunkLoadingTile> Set<ChunkPos> getChunksToLoad(T tile) {
-        Set<ChunkPos> chunksToLoad = tile.getChunksToLoad();
-        Set<ChunkPos> chunkPoses = new HashSet<>(chunksToLoad != null ? chunksToLoad : Collections.emptyList());
-        chunkPoses.add(new ChunkPos(tile.getPos()));
-        return chunkPoses;
+    public static void register() {
+        if(registered)return;registered=true;
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerWorldEvents.LOAD.register((server,world)->restoreWorld(world));
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerWorldEvents.UNLOAD.register((server,world)->unloadWorld(world));
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_WORLD_TICK.register(ChunkLoaderManager::tick);
     }
-
-    public static void rebindTickets(List<ForgeChunkManager.Ticket> tickets, World world) {
-        TICKETS.clear();
-        if (BCLibConfig.chunkLoadingLevel != BCLibConfig.ChunkLoaderLevel.NONE) {
-            for (ForgeChunkManager.Ticket ticket : tickets) {
-                BlockPos pos = NBTUtilBC.readBlockPos(ticket.getModData().getTag("location"));
-                if (pos == null) {
-                    ForgeChunkManager.releaseTicket(ticket);
-                    continue;
-                }
-                WorldPos wPos = new WorldPos(world, pos);
-                if (TICKETS.containsKey(wPos)) {
-                    ForgeChunkManager.releaseTicket(ticket);
-                    continue;
-                }
-                TileEntity tile = world.getTileEntity(pos);
-                if (tile == null || !(tile instanceof IChunkLoadingTile) || !canLoadFor((IChunkLoadingTile) tile)) {
-                    TICKETS.remove(wPos);
-                    ForgeChunkManager.releaseTicket(ticket);
-                    continue;
-                }
-                TICKETS.put(wPos, ticket);
-                for (ChunkPos chunkPos : getChunksToLoad((TileEntity & IChunkLoadingTile) tile)) {
-                    ForgeChunkManager.forceChunk(ticket, chunkPos);
-                }
+    private static State state(ServerWorld world) {
+        return WORLDS.computeIfAbsent(world,w->w.getPersistentStateManager().getOrCreate(State::read,State::new,SAVE_ID));
+    }
+    public static void restoreWorld(ServerWorld world) {
+        State state=state(world);state.level=BCLibConfig.chunkLoadingLevel;state.startupTicks=0;
+        for(var entry:List.copyOf(state.saved.entrySet())) {
+            BlockPos pos=entry.getKey();
+            if(!world.isInBuildLimit(pos) || !world.getWorldBorder().contains(pos)) {
+                state.saved.remove(pos);state.markDirty();continue;
+            }
+            if(!state.level.canLoad(entry.getValue()) || state.active.containsKey(pos))continue;
+            var chunk=new ChunkPos(pos);world.getChunkManager().addTicket(TICKET,chunk,2,pos);
+            state.active.put(pos,new Lease(new WeakReference<>(null),Set.of(chunk)));state.pending.add(pos);
+        }
+    }
+    public static void unloadWorld(ServerWorld world) {
+        State state=WORLDS.remove(world);if(state==null)return;
+        for(var entry:state.active.entrySet())remove(world,entry.getKey(),entry.getValue());
+        state.active.clear();state.pending.clear();
+    }
+    private static void tick(ServerWorld world) {
+        State state=state(world);
+        if(state.level!=BCLibConfig.chunkLoadingLevel) {
+            var tiles=new ArrayList<BlockEntity>();
+            for(var lease:state.active.values())if(lease.tile.get()!=null)tiles.add(lease.tile.get());
+            for(var entry:state.active.entrySet())remove(world,entry.getKey(),entry.getValue());
+            state.active.clear();state.pending.clear();restoreWorld(world);
+            for(var tile:tiles)if(tile instanceof IChunkLoadingTile loading && !tile.isRemoved())update(tile,loading,world);
+        }
+        if(++state.startupTicks<10)return;
+        for(var pos:List.copyOf(state.pending)) {
+            if(!world.isChunkLoaded(pos))continue;
+            var tile=world.getBlockEntity(pos);
+            if(tile instanceof IChunkLoadingTile loading && !tile.isRemoved())update(tile,loading,world);
+            else {
+                var lease=state.active.remove(pos);if(lease!=null)remove(world,pos,lease);
+                state.saved.remove(pos);state.pending.remove(pos);state.markDirty();
             }
         }
     }
-
-    @SuppressWarnings("BooleanMethodIsAlwaysInverted")
-    private static boolean canLoadFor(IChunkLoadingTile tile) {
-        return BCLibConfig.chunkLoadingLevel.canLoad(tile.getLoadType());
+    public static <T extends BlockEntity & IChunkLoadingTile> void loadChunksForTile(T tile) {
+        if(tile.getWorld() instanceof ServerWorld world && !tile.isRemoved())update(tile,tile,world);
+    }
+    private static void update(BlockEntity tile,IChunkLoadingTile loading,ServerWorld world) {
+        State state=state(world);BlockPos pos=tile.getPos().toImmutable();LoadType type=loading.getLoadType();
+        if(type==null) {forget(tile,world);return;}
+        if(state.saved.put(pos,type)!=type)state.markDirty();
+        state.pending.remove(pos);
+        if(!BCLibConfig.chunkLoadingLevel.canLoad(type)) {release(tile,world);return;}
+        var wanted=new HashSet<ChunkPos>();
+        var additional=loading.getChunksToLoad();if(additional!=null)wanted.addAll(additional);
+        wanted.add(new ChunkPos(pos));
+        var previous=state.active.get(pos);var before=previous==null?Set.<ChunkPos>of():previous.chunks;
+        for(var chunk:before)if(!wanted.contains(chunk))world.getChunkManager().removeTicket(TICKET,chunk,2,pos);
+        for(var chunk:wanted)if(!before.contains(chunk))world.getChunkManager().addTicket(TICKET,chunk,2,pos);
+        state.active.put(pos,new Lease(new WeakReference<>(tile),Set.copyOf(wanted)));
+    }
+    private static void remove(ServerWorld world,BlockPos owner,Lease lease) {
+        for(var chunk:lease.chunks)world.getChunkManager().removeTicket(TICKET,chunk,2,owner);
+    }
+    private static void release(BlockEntity tile,ServerWorld world) {
+        State state=state(world);var lease=state.active.get(tile.getPos());
+        if(lease==null || lease.tile.get()!=null && lease.tile.get()!=tile)return;
+        state.active.remove(tile.getPos());state.pending.remove(tile.getPos());remove(world,tile.getPos(),lease);
+    }
+    /** Detachment removes runtime tickets but preserves the loader for the next world start. */
+    public static <T extends BlockEntity & IChunkLoadingTile> void releaseChunksFor(T tile) {
+        if(tile.getWorld() instanceof ServerWorld world)release(tile,world);
+    }
+    /** Actual block removal also removes its saved registration. */
+    public static <T extends BlockEntity & IChunkLoadingTile> void forget(T tile) {
+        if(tile.getWorld() instanceof ServerWorld world)forget(tile,world);
+    }
+    private static void forget(BlockEntity tile,ServerWorld world) {
+        State state=state(world);var lease=state.active.get(tile.getPos());
+        if(lease!=null && lease.tile.get()!=null && lease.tile.get()!=tile)return;
+        release(tile,world);if(state.saved.remove(tile.getPos())!=null)state.markDirty();
+    }
+    public static <T extends BlockEntity & IChunkLoadingTile> Set<ChunkPos> getChunksToLoad(T tile) {
+        var chunks=new HashSet<ChunkPos>();if(tile.getChunksToLoad()!=null)chunks.addAll(tile.getChunksToLoad());
+        chunks.add(new ChunkPos(tile.getPos()));return chunks;
+    }
+    public static Set<ChunkPos> getActiveChunks(ServerWorld world,BlockPos owner) {
+        var lease=state(world).active.get(owner);return lease==null?Set.of():lease.chunks;
     }
 }

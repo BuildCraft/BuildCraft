@@ -4,7 +4,8 @@
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package buildcraft.builders;
 
-import net.minecraft.block.material.Material;
+import buildcraft.lib.compat.MaterialBC;
+import net.minecraft.block.AbstractBlock;
 
 import buildcraft.lib.registry.RegistrationHelper;
 
@@ -36,22 +37,24 @@ public class BCBuildersBlocks {
     public static BlockQuarry quarry;
 
     public static void fmlPreInit() {
-        filler = HELPER.addBlockAndItem(new BlockFiller(Material.IRON, "block.filler"));
-        builder = HELPER.addBlockAndItem(new BlockBuilder(Material.IRON, "block.builder"));
-        architect = HELPER.addBlockAndItem(new BlockArchitectTable(Material.IRON, "block.architect"));
-        library = HELPER.addBlockAndItem(new BlockElectronicLibrary(Material.IRON, "block.library"));
-        replacer = HELPER.addBlockAndItem(new BlockReplacer(Material.IRON, "block.replacer"));
+        filler = HELPER.addBlockAndItem("block.filler", () -> new BlockFiller(MaterialBC.IRON, "block.filler"));
+        builder = HELPER.addBlockAndItem("block.builder", () -> new BlockBuilder(MaterialBC.IRON, "block.builder"));
+        architect = HELPER.addBlockAndItem("block.architect", () -> new BlockArchitectTable(MaterialBC.IRON, "block.architect"));
+        library = HELPER.addBlockAndItem("block.library", () -> new BlockElectronicLibrary(MaterialBC.IRON, "block.library"));
+        replacer = HELPER.addBlockAndItem("block.replacer", () -> new BlockReplacer(MaterialBC.IRON, "block.replacer"));
 
-        frame = HELPER.addBlockAndItem(new BlockFrame(Material.IRON, "block.frame"));
-        quarry = HELPER.addBlockAndItem(new BlockQuarry(Material.IRON, "block.quarry"));
+        frame = HELPER.addBlockAndItem("block.frame", () -> new BlockFrame(AbstractBlock.Settings.create()
+            .mapColor(net.minecraft.block.MapColor.IRON_GRAY).nonOpaque().dropsNothing()
+            .strength(0.5f).sounds(net.minecraft.sound.BlockSoundGroup.METAL), "block.frame"));
+        quarry = HELPER.addBlockAndItem("block.quarry", () -> new BlockQuarry(MaterialBC.IRON, "block.quarry"));
     }
 
     public static void fmlInit() {
-        HELPER.registerTile(TileFiller.class, "tile.filler");
-        HELPER.registerTile(TileBuilder.class, "tile.builder");
-        HELPER.registerTile(TileArchitectTable.class, "tile.architect");
-        HELPER.registerTile(TileElectronicLibrary.class, "tile.library");
-        HELPER.registerTile(TileReplacer.class, "tile.replacer");
-        HELPER.registerTile(TileQuarry.class, "tile.quarry");
+        HELPER.registerTile(TileFiller.class, "tile.filler", TileFiller::new, filler);
+        HELPER.registerTile(TileBuilder.class, "tile.builder", TileBuilder::new, builder);
+        HELPER.registerTile(TileArchitectTable.class, "tile.architect", TileArchitectTable::new, architect);
+        HELPER.registerTile(TileElectronicLibrary.class, "tile.library", TileElectronicLibrary::new, library);
+        HELPER.registerTile(TileReplacer.class, "tile.replacer", TileReplacer::new, replacer);
+        HELPER.registerTile(TileQuarry.class, "tile.quarry", TileQuarry::new, quarry);
     }
 }

@@ -7,13 +7,12 @@
 package buildcraft.lib.client.guide.parts.recipe;
 
 import java.util.Arrays;
-import java.util.Map.Entry;
 
 import javax.annotation.Nonnull;
 
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
-import net.minecraft.item.crafting.FurnaceRecipes;
+import net.minecraft.nbt.NbtCompound;
 
 import buildcraft.lib.client.guide.GuiGuide;
 import buildcraft.lib.client.guide.parts.GuidePartFactory;
@@ -27,13 +26,15 @@ public class GuideSmeltingFactory implements GuidePartFactory {
     public GuideSmeltingFactory(ItemStack input, ItemStack output) {
         this.input = StackUtil.asNonNull(input);
         this.output = StackUtil.asNonNull(output);
-        this.hash = Arrays.hashCode(new int[] { input.serializeNBT().hashCode(), output.serializeNBT().hashCode() });
+        this.hash = Arrays.hashCode(new int[] { input.writeNbt(new NbtCompound()).hashCode(), output.writeNbt(new NbtCompound()).hashCode() });
     }
 
     public static GuideSmeltingFactory create(ItemStack stack) {
-        for (Entry<ItemStack, ItemStack> entry : FurnaceRecipes.instance().getSmeltingList().entrySet()) {
-            if (ItemStack.areItemsEqual(stack, entry.getValue())) {
-                return new GuideSmeltingFactory(entry.getKey(), stack);
+        for (var recipe : GuideRecipes.all(net.minecraft.recipe.RecipeType.SMELTING)) {
+            ItemStack output = recipe.getOutput(GuideRecipes.registries());
+            if (ItemStack.areItemsEqual(stack, output)) {
+                ItemStack[] inputs = recipe.getIngredients().get(0).getMatchingStacks();
+                if (inputs.length > 0) return new GuideSmeltingFactory(inputs[0], output);
             }
         }
         return null;
@@ -62,7 +63,7 @@ public class GuideSmeltingFactory implements GuidePartFactory {
         // Shortcut out of this full itemstack comparison as its really expensive
         if (hash != other.hash) return false;
 
-        return ItemStack.areItemStacksEqual(input, other.input)//
-            && ItemStack.areItemStacksEqual(output, other.output);
+        return ItemStack.areEqual(input, other.input)//
+            && ItemStack.areEqual(output, other.output);
     }
 }

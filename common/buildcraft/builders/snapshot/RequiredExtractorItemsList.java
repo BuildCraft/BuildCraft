@@ -14,9 +14,9 @@ import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
-import net.minecraft.block.state.IBlockState;
+import net.minecraft.block.BlockState;
 import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NbtCompound;
 
 import buildcraft.lib.misc.NBTUtilBC;
 
@@ -25,20 +25,22 @@ public class RequiredExtractorItemsList extends RequiredExtractor {
 
     @Nonnull
     @Override
-    public List<ItemStack> extractItemsFromBlock(@Nonnull IBlockState blockState, @Nullable NBTTagCompound tileNbt) {
+    public List<ItemStack> extractItemsFromBlock(@Nonnull BlockState blockState, @Nullable NbtCompound tileNbt) {
         return Optional.ofNullable(path.get(tileNbt))
+            .filter(net.minecraft.nbt.NbtList.class::isInstance)
             .map(NBTUtilBC::readCompoundList)
-            .map(stream -> stream.map(ItemStack::new).collect(Collectors.toList()))
+            .map(stream -> stream.map(ItemStack::fromNbt).collect(Collectors.toList()))
             .map(Collections::unmodifiableList)
             .orElseGet(Collections::emptyList);
     }
 
     @Nonnull
     @Override
-    public List<ItemStack> extractItemsFromEntity(@Nonnull NBTTagCompound entityNbt) {
+    public List<ItemStack> extractItemsFromEntity(@Nonnull NbtCompound entityNbt) {
         return Optional.ofNullable(path.get(entityNbt))
+            .filter(net.minecraft.nbt.NbtList.class::isInstance)
             .map(NBTUtilBC::readCompoundList)
-            .map(stream -> stream.map(ItemStack::new).collect(Collectors.toList()))
+            .map(stream -> stream.map(ItemStack::fromNbt).collect(Collectors.toList()))
             .map(Collections::unmodifiableList)
             .orElseGet(Collections::emptyList);
     }

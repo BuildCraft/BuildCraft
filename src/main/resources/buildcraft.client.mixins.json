@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "package": "buildcraft.lib.mixin.client",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "buildcraft-refmap.json",
+  "client": ["AtlasSourceManagerAccessor", "DebugHudMixin", "WorldRenderTraceMixin", "ClientPlayerInteractionManagerMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

@@ -1,226 +1,87 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.transport.wire;
 
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.function.Function;
-import java.util.stream.Collectors;
-
-import com.google.common.base.Predicates;
-
-import org.apache.commons.lang3.tuple.Pair;
-
-import net.minecraft.entity.player.EntityPlayerMP;
-import net.minecraft.item.EnumDyeColor;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.nbt.NBTTagList;
-import net.minecraft.tileentity.TileEntity;
+import java.util.*;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.DyeColor;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.world.PersistentState;
 import net.minecraft.world.World;
-import net.minecraft.world.storage.MapStorage;
-import net.minecraft.world.storage.WorldSavedData;
-
-import net.minecraftforge.common.util.Constants;
-
-import buildcraft.api.core.BCLog;
-import buildcraft.api.transport.EnumWirePart;
 import buildcraft.api.transport.IWireEmitter;
 import buildcraft.api.transport.pipe.IPipeHolder;
-import buildcraft.api.transport.pluggable.PipePluggable;
 
-import buildcraft.lib.net.MessageManager;
-
-public class WorldSavedDataWireSystems extends WorldSavedData {
+/** Derived networks for loaded pipes. The authoritative wire parts live in tile NBT.
+ * Remake by FelixMantra: rebuild topology at world-tick boundaries and sync per watched tile. */
+public class WorldSavedDataWireSystems extends PersistentState {
     public static final String DATA_NAME = "buildcraft_wire_systems";
-    public World world;
+    private final World world;
     public final Map<WireSystem, Boolean> wireSystems = new HashMap<>();
+    private final Map<WireSystem.WireElement, List<WireSystem>> index = new HashMap<>();
+    private final Map<BlockPos, IPipeHolder> holders = new HashMap<>();
     public boolean gatesChanged = true;
-    public boolean structureChanged = true;
-    public final List<WireSystem> changedSystems = new ArrayList<>();
-    public final List<EntityPlayerMP> changedPlayers = new ArrayList<>();
-    public final Map<WireSystem.WireElement, IWireEmitter> emittersCache = new HashMap<>();
+    private boolean structureChanged = true;
 
-    private final Map<WireSystem.WireElement, List<WireSystem>> elementsToWireSystemsIndex = new HashMap<>();
+    public WorldSavedDataWireSystems(World world) { this.world = world; }
+    public World getWorld() { return world; }
+    public void markStructureChanged() { structureChanged = true; gatesChanged = true; }
 
-    public WorldSavedDataWireSystems() {
-        super(DATA_NAME);
+    public void register(IPipeHolder holder) {
+        if (holders.put(holder.getPipePos().toImmutable(), holder) != holder) markStructureChanged();
     }
-
-    public WorldSavedDataWireSystems(String name) {
-        super(name);
+    public void unregister(IPipeHolder holder) {
+        if (holders.remove(holder.getPipePos(), holder)) markStructureChanged();
     }
-
-    public void markStructureChanged() {
-        structureChanged = true;
-        gatesChanged = true;
-        emittersCache.clear();
+    public IPipeHolder getLoadedHolder(BlockPos pos) {
+        var holder = holders.get(pos);
+        return holder != null && !holder.getPipeTile().isRemoved() && world.isChunkLoaded(pos)
+            && world.getBlockEntity(pos) == holder.getPipeTile() ? holder : null;
     }
-
     public List<WireSystem> getWireSystemsWithElement(WireSystem.WireElement element) {
-        List<WireSystem> wireSystemsWithElement = this.elementsToWireSystemsIndex.get(element);
-        return wireSystemsWithElement != null ? new ArrayList<>(wireSystemsWithElement) : Collections.emptyList();
+        return new ArrayList<>(getWireSystemsWithElementAsReadOnlyList(element));
     }
-
     public List<WireSystem> getWireSystemsWithElementAsReadOnlyList(WireSystem.WireElement element) {
-        return this.elementsToWireSystemsIndex.getOrDefault(element, Collections.emptyList());
+        return index.getOrDefault(element, List.of());
     }
+    public void rebuildWireSystemsAround(IPipeHolder holder) { markStructureChanged(); }
 
-    public void removeWireSystem(WireSystem wireSystem) {
-        wireSystems.remove(wireSystem);
-        wireSystem.elements.forEach(elementIn -> {
-            elementsToWireSystemsIndex.computeIfPresent(elementIn, (element, wireSystems) -> {
-                wireSystems.remove(wireSystem);
-                return wireSystems.isEmpty() ? null : wireSystems;
-            });
-        });
-        markStructureChanged();
-    }
-
-    public void addWireSystem(WireSystem wireSystem, boolean powered) {
-        if (this.wireSystems.put(wireSystem, powered) == null) {
-            wireSystem.elements.forEach(systemElement -> {
-                List<WireSystem> wireSystemsWithElement = this.elementsToWireSystemsIndex.computeIfAbsent(systemElement, unused -> new ArrayList<>());
-                if (wireSystemsWithElement.contains(wireSystem)) {
-                    throw new IllegalStateException();
-                }
-                wireSystemsWithElement.add(wireSystem);
-            });
-        }
-    }
-
-    public void buildAndAddWireSystem(WireSystem.WireElement element) {
-        WireSystem wireSystem = new WireSystem(this, element);
-        if(!wireSystem.isEmpty()) {
-            this.addWireSystem(wireSystem, false);
-            wireSystems.put(wireSystem, wireSystem.update(this));
-        }
-        markStructureChanged();
-    }
-
-    public void rebuildWireSystemsAround(IPipeHolder holder) {
-        Arrays.stream(EnumWirePart.values())
-                .flatMap(part -> WireSystem.getConnectedElementsOfElement(world, new WireSystem.WireElement(holder.getPipePos(), part)).stream())
-                .distinct()
-                .forEach(this::buildAndAddWireSystem);
-    }
-
-    public IWireEmitter getEmitter(WireSystem.WireElement element) {
-        if (element.type == WireSystem.WireElement.Type.EMITTER_SIDE) {
-            if (!emittersCache.containsKey(element)) {
-                if (!world.isBlockLoaded(element.blockPos)) {
-                    BCLog.logger.warn("[transport.wire] Ghost loading " + element.blockPos + " to look for an emitter!");
-                }
-                TileEntity tile = world.getTileEntity(element.blockPos);
-                if (tile instanceof IPipeHolder) {
-                    IPipeHolder holder = (IPipeHolder) tile;
-                    PipePluggable plug = holder.getPluggable(element.emitterSide);
-                    if(plug instanceof IWireEmitter) {
-                        emittersCache.put(element, (IWireEmitter) plug);
-                    }
-                }
-                if (!emittersCache.containsKey(element)) {
-                    throw new IllegalStateException("Tried to get a wire element when none existed! THIS IS A BUG " + element);
-                }
-            }
-            return emittersCache.get(element);
-        }
-        return null;
-    }
-
-    public boolean isEmitterEmitting(WireSystem.WireElement element, EnumDyeColor color) {
-        if (!world.isBlockLoaded(element.blockPos)) {
-            BCLog.logger.warn("[transport.wire] Ghost loading " + element.blockPos + " to look for an emitter!");
-        }
-        TileEntity tile = world.getTileEntity(element.blockPos);
-        if(tile instanceof IPipeHolder) {
-            IPipeHolder holder = (IPipeHolder) tile;
-            if (holder.getPluggable(element.emitterSide) instanceof IWireEmitter) {
-                return getEmitter(element).isEmitting(color);
-            }
-        }
-        return false;
+    public boolean isEmitterEmitting(WireSystem.WireElement element, DyeColor color) {
+        var holder = getLoadedHolder(element.blockPos);
+        return holder != null && holder.getPluggable(element.emitterSide) instanceof IWireEmitter emitter
+            && emitter.isEmitting(color);
     }
 
     public void tick() {
-        if(gatesChanged) {
-            wireSystems.replaceAll((wireSystem, oldPowered) -> {
-                boolean newPowered = wireSystem.update(this);
-                if (oldPowered != newPowered) {
-                    changedSystems.add(wireSystem);
+        if (holders.entrySet().removeIf(e -> getLoadedHolder(e.getKey()) == null)) markStructureChanged();
+        if (structureChanged) {
+            wireSystems.clear(); index.clear();
+            for (var holder : holders.values()) {
+                var manager = (WireManager) holder.getWireManager();
+                for (var part : manager.parts.keySet()) {
+                    var element = new WireSystem.WireElement(holder.getPipePos(), part);
+                    if (index.containsKey(element)) continue;
+                    var system = new WireSystem(this, element);
+                    if (system.isEmpty()) continue;
+                    wireSystems.put(system, false);
+                    for (var member : system.elements) index.computeIfAbsent(member, ignored -> new ArrayList<>()).add(system);
                 }
-                return newPowered;
-            });
-        }
-        world.getPlayers(EntityPlayerMP.class, Predicates.alwaysTrue()).forEach(player -> {
-            Map<Integer, WireSystem> changedWires = this.wireSystems.keySet().stream()
-                    .filter(wireSystem -> wireSystem.isPlayerWatching(player) && (structureChanged || changedPlayers.contains(player)))
-                    .collect(Collectors.toMap(ws -> ws.networkId, Function.identity()));
-            if(!changedWires.isEmpty()) {
-                MessageManager.sendTo(new MessageWireSystems(changedWires), player);
+                manager.updateBetweens(true);
             }
-            Map<Integer, Boolean> hashesPowered = this.wireSystems.entrySet().stream()
-                    .filter(systemPower ->
-                            systemPower.getKey().isPlayerWatching(player) &&
-                                    (structureChanged || changedSystems.contains(systemPower.getKey()) || changedPlayers.contains(player))
-                    )
-                    .map(systemPowered -> Pair.of(systemPowered.getKey().networkId, systemPowered.getValue()))
-                    .collect(Collectors.toMap(Pair::getLeft, Pair::getRight));
-            if(!hashesPowered.isEmpty()) {
-                MessageManager.sendTo(new MessageWireSystemsPowered(hashesPowered), player);
-            }
-        });
-        if(structureChanged || !changedSystems.isEmpty()) {
-            markDirty();
+            structureChanged = false;
+            gatesChanged = true;
         }
-        structureChanged = false;
-        changedSystems.clear();
-        changedPlayers.clear();
-    }
-
-    @Override
-    public NBTTagCompound writeToNBT(NBTTagCompound nbt) {
-        NBTTagList entriesList = new NBTTagList();
-        wireSystems.forEach((wireSystem, powered) -> {
-            NBTTagCompound entry = new NBTTagCompound();
-            entry.setTag("wireSystem", wireSystem.writeToNBT());
-            entry.setBoolean("powered", powered);
-            entriesList.appendTag(entry);
-        });
-        nbt.setTag("entries", entriesList);
-        return nbt;
-    }
-
-    @Override
-    public void readFromNBT(NBTTagCompound nbt) {
-        wireSystems.clear();
-        this.elementsToWireSystemsIndex.clear();
-
-        NBTTagList entriesList = nbt.getTagList("entries", Constants.NBT.TAG_COMPOUND);
-        for(int i = 0; i < entriesList.tagCount(); i++) {
-            NBTTagCompound entry = entriesList.getCompoundTagAt(i);
-            this.addWireSystem(new WireSystem(entry.getCompoundTag("wireSystem")), entry.getBoolean("powered"));
+        if (gatesChanged) {
+            wireSystems.replaceAll((system, old) -> system.update(this));
+            gatesChanged = false;
+            for (var holder : holders.values()) ((WireManager)holder.getWireManager()).syncPower();
         }
     }
 
+    // Old world-level graph snapshots may contain unloaded or removed emitters. Never revive them.
+    @Override public NbtCompound writeNbt(NbtCompound nbt) { return nbt; }
+    public static WorldSavedDataWireSystems fromNbt(NbtCompound nbt, World world) { return new WorldSavedDataWireSystems(world); }
     public static WorldSavedDataWireSystems get(World world) {
-        if(world.isRemote) {
-            throw new UnsupportedOperationException("Attempted to get WorldSavedDataWireSystems on the client!");
-        }
-        MapStorage storage = world.getPerWorldStorage();
-        WorldSavedDataWireSystems instance = (WorldSavedDataWireSystems) storage.getOrLoadData(WorldSavedDataWireSystems.class, DATA_NAME);
-        if (instance == null) {
-            instance = new WorldSavedDataWireSystems();
-            storage.setData(DATA_NAME, instance);
-        }
-        instance.world = world;
-        return instance;
+        if (!(world instanceof ServerWorld server)) throw new IllegalArgumentException("Wire systems require a server world");
+        return server.getPersistentStateManager().getOrCreate(nbt -> fromNbt(nbt, world), () -> new WorldSavedDataWireSystems(world), DATA_NAME);
     }
 }

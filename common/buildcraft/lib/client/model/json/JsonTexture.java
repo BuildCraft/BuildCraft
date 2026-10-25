@@ -11,7 +11,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonSyntaxException;
 
-import net.minecraft.util.JsonUtils;
+import net.minecraft.util.JsonHelper;
 
 import buildcraft.lib.client.model.ModelUtil.UvFaceData;
 import buildcraft.lib.expression.DefaultContexts;
@@ -39,8 +39,8 @@ public class JsonTexture {
 
     public JsonTexture(JsonObject obj) {
         try {
-            location = JsonUtils.getString(obj, "location");
-            JsonArray uvs = JsonUtils.getJsonArray(obj, "uv");
+            location = JsonHelper.getString(obj, "location");
+            JsonArray uvs = JsonHelper.getArray(obj, "uv");
             if (uvs.size() != 4) {
                 throw new JsonSyntaxException("Must have 4 elements (uMin, vMin, uMax, vMax)");
             }

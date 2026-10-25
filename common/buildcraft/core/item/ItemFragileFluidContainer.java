@@ -1,202 +1,106 @@
+/*
+ * Copyright (c) 2017 SpaceToad and the BuildCraft team
+ * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+ * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ */
 package buildcraft.core.item;
 
-import java.util.List;
-
-import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
-import net.minecraft.client.util.ITooltipFlag;
-import net.minecraft.creativetab.CreativeTabs;
 import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.NonNullList;
-import net.minecraft.world.World;
+import net.minecraft.util.collection.DefaultedList;
+import net.fabricmc.fabric.api.transfer.v1.context.ContainerItemContext;
+import net.fabricmc.fabric.api.transfer.v1.fluid.*;
+import net.fabricmc.fabric.api.transfer.v1.item.ItemVariant;
+import net.fabricmc.fabric.api.transfer.v1.storage.StoragePreconditions;
+import net.fabricmc.fabric.api.transfer.v1.storage.base.SingleSlotStorage;
+import net.fabricmc.fabric.api.transfer.v1.transaction.TransactionContext;
+import net.minecraft.text.Text;
 
-import net.minecraftforge.common.capabilities.Capability;
-import net.minecraftforge.common.capabilities.ICapabilityProvider;
-import net.minecraftforge.fluids.FluidStack;
-import net.minecraftforge.fluids.capability.CapabilityFluidHandler;
-import net.minecraftforge.fluids.capability.FluidTankProperties;
-import net.minecraftforge.fluids.capability.IFluidHandlerItem;
-import net.minecraftforge.fluids.capability.IFluidTankProperties;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
+import buildcraft.lib.compat.FluidStackBC;
 import buildcraft.api.items.IItemFluidShard;
-
-import buildcraft.lib.fluid.BCFluid;
 import buildcraft.lib.item.ItemBC_Neptune;
-import buildcraft.lib.misc.LocaleUtil;
-import buildcraft.lib.misc.NBTUtilBC;
-import buildcraft.lib.misc.StackUtil;
 
 public class ItemFragileFluidContainer extends ItemBC_Neptune implements IItemFluidShard {
+    /** Half a bucket, in exact Fabric droplets. Remake by FelixMantra. */
+    public static final long MAX_FLUID_HELD = FluidConstants.BUCKET / 2;
 
-    // Half of a bucket
-    public static final int MAX_FLUID_HELD = 500;
-
-    public ItemFragileFluidContainer(String id) {
-        super(id);
-        setMaxStackSize(1);
+    public ItemFragileFluidContainer(Settings settings, String id) {
+        super(settings.maxCount(1), id);
     }
 
-    @Override
-    public ICapabilityProvider initCapabilities(ItemStack stack, NBTTagCompound nbt) {
-        return new FragileFluidHandler(stack);
+    public ItemStack stack(FluidVariant fluid, long amount) {
+        if (fluid.isBlank() || amount <= 0 || amount > MAX_FLUID_HELD) throw new IllegalArgumentException("Invalid fluid shard amount");
+        var stack = new ItemStack(this);
+        stack.getOrCreateNbt().put("fluid", FluidStackBC.of(fluid, amount).toNbt());
+        return stack;
     }
 
-    @Override
-    protected void addSubItems(CreativeTabs tab, NonNullList<ItemStack> items) {
-        // Never allow this to be displayed in a creative tab -- we don't want to list every single fluid...
+    public static FluidStackBC getFluid(ItemStack stack) {
+        if (!(stack.getItem() instanceof ItemFragileFluidContainer)) return FluidStackBC.EMPTY;
+        var fluid = FluidStackBC.fromNbt(stack.getSubNbt("fluid"));
+        return fluid == null || fluid.isEmpty() ? FluidStackBC.EMPTY
+            : FluidStackBC.of(fluid.getFluidVariant(), Math.min(MAX_FLUID_HELD, fluid.getAmount()));
     }
 
-    @Override
-    public String getItemStackDisplayName(ItemStack stack) {
-        FluidStack fluid = getFluid(stack);
-
-        String localized;
-
-        if (fluid == null) {
-            localized = "ERROR! NULL FLUID!";
-        } else if (fluid.getFluid() instanceof BCFluid) {
-            BCFluid bcFluid = (BCFluid) fluid.getFluid();
-            if (bcFluid.isHeatable()) {
-                // Add the heatable bit to the end of the name
-                localized = bcFluid.getBareLocalizedName(fluid);
-                String whole = LocaleUtil.localize(getUnlocalizedName() + ".name", localized);
-                return LocaleUtil.localize("buildcraft.fluid.heat_" + bcFluid.getHeatValue(), whole);
-            } else {
-                localized = fluid.getLocalizedName();
-            }
-        } else {
-            localized = fluid.getLocalizedName();
-        }
-        return LocaleUtil.localize(getUnlocalizedName() + ".name", localized);
+    @Override public Text getName(ItemStack stack) {
+        var fluid = getFluid(stack);
+        return fluid.isEmpty() ? Text.translatable("item.buildcraftcore.fragile_fluid_shard.empty")
+            : Text.translatable("item.fragile_fluid_shard.name", FluidVariantAttributes.getName(fluid.getFluidVariant()));
     }
 
-    @SideOnly(Side.CLIENT)
-    @Override
-    public void addInformation(ItemStack stack, @Nullable World worldIn, List<String> tooltip, ITooltipFlag flagIn) {
-        super.addInformation(stack, worldIn, tooltip, flagIn);
-        NBTTagCompound fluidTag = stack.getSubCompound("fluid");
-        if (fluidTag != null) {
-            FluidStack fluid = FluidStack.loadFluidStackFromNBT(fluidTag);
-            if (fluid != null && fluid.amount > 0) {
-                tooltip.add(LocaleUtil.localizeFluidStaticAmount(fluid.amount, MAX_FLUID_HELD));
-            }
+    @Override public void appendTooltip(ItemStack stack, @Nullable net.minecraft.world.World world,
+            java.util.List<Text> tooltip, net.minecraft.client.item.TooltipContext context) {
+        var fluid = getFluid(stack);
+        if (!fluid.isEmpty()) {
+            var amount = java.math.BigDecimal.valueOf(fluid.getAmount()).divide(java.math.BigDecimal.valueOf(81),
+                3, java.math.RoundingMode.HALF_UP).stripTrailingZeros().toPlainString();
+            tooltip.add(Text.translatable("tooltip.buildcraftcore.fluid_shard.amount", amount));
         }
     }
 
     @Override
-    public void addFluidDrops(NonNullList<ItemStack> toDrop, FluidStack fluid) {
-        if (fluid == null) {
-            return;
-        }
-        int amount = fluid.amount;
-        if (amount >= MAX_FLUID_HELD) {
-            FluidStack fluid2 = fluid.copy();
-            fluid2.amount = MAX_FLUID_HELD;
-            while (amount >= MAX_FLUID_HELD) {
-                ItemStack stack = new ItemStack(this);
-                setFluid(stack, fluid2);
-                amount -= MAX_FLUID_HELD;
-                toDrop.add(stack);
-            }
-        }
-        if (amount > 0) {
-            ItemStack stack = new ItemStack(this);
-            setFluid(stack, new FluidStack(fluid, amount));
-            toDrop.add(stack);
+    public void addFluidDrops(DefaultedList<ItemStack> toDrop, @Nullable FluidStackBC fluid) {
+        if (fluid == null || fluid.isEmpty()) return;
+        long remaining = fluid.getAmount();
+        while (remaining > 0) {
+            long amount = Math.min(remaining, MAX_FLUID_HELD);
+            toDrop.add(stack(fluid.getFluidVariant(), amount));
+            remaining -= amount;
         }
     }
 
-    static void setFluid(ItemStack container, FluidStack fluid) {
-        NBTTagCompound nbt = NBTUtilBC.getItemData(container);
-        nbt.setTag("fluid", fluid.writeToNBT(new NBTTagCompound()));
-    }
-
-    @Nullable
-    static FluidStack getFluid(ItemStack container) {
-        if (container.isEmpty()) {
-            return null;
-        }
-        NBTTagCompound fluidNbt = container.getSubCompound("fluid");
-        if (fluidNbt == null) {
-            return null;
-        }
-        return FluidStack.loadFluidStackFromNBT(fluidNbt);
-    }
-
-    public class FragileFluidHandler implements IFluidHandlerItem, ICapabilityProvider {
-
-        @Nonnull
-        private ItemStack container;
-
-        public FragileFluidHandler(@Nonnull ItemStack container) {
-            this.container = container;
-        }
-
-        @Override
-        public boolean hasCapability(Capability<?> capability, EnumFacing facing) {
-            return getCapability(capability, facing) != null;
-        }
-
-        @Override
-        public <T> T getCapability(Capability<T> capability, EnumFacing facing) {
-            if (capability == CapabilityFluidHandler.FLUID_HANDLER_ITEM_CAPABILITY
-                || capability == CapabilityFluidHandler.FLUID_HANDLER_CAPABILITY) {
-                return (T) this;
+    /** Context-backed extraction keeps both the item replacement and receiver in one transaction. */
+    public SingleSlotStorage<FluidVariant> storage(ContainerItemContext context) {
+        return new SingleSlotStorage<>() {
+            private FluidStackBC contents() { return getFluid(context.getItemVariant().toStack()); }
+            @Override public boolean supportsInsertion() { return false; }
+            @Override public boolean supportsExtraction() { return context.getItemVariant().isOf(ItemFragileFluidContainer.this); }
+            @Override public long insert(FluidVariant resource, long max, TransactionContext tx) {
+                StoragePreconditions.notBlankNotNegative(resource, max); return 0;
             }
-            return null;
-        }
-
-        @Override
-        public IFluidTankProperties[] getTankProperties() {
-            return new IFluidTankProperties[] {
-                new FluidTankProperties(getFluid(container), MAX_FLUID_HELD, false, true) };
-        }
-
-        @Override
-        public int fill(FluidStack resource, boolean doFill) {
-            return 0;
-        }
-
-        @Override
-        public FluidStack drain(FluidStack resource, boolean doDrain) {
-            FluidStack fluid = ItemFragileFluidContainer.getFluid(container);
-            if (fluid == null || resource == null) {
-                return null;
-            }
-            if (!fluid.isFluidEqual(resource)) {
-                return null;
-            }
-            return drain(resource.amount, doDrain);
-        }
-
-        @Override
-        public FluidStack drain(int maxDrain, boolean doDrain) {
-            FluidStack fluid = ItemFragileFluidContainer.getFluid(container);
-            if (fluid == null || maxDrain <= 0) {
-                return null;
-            }
-            int toDrain = Math.min(maxDrain, fluid.amount);
-            FluidStack f = new FluidStack(fluid, toDrain);
-            if (doDrain) {
-                fluid.amount -= toDrain;
-                if (fluid.amount <= 0) {
-                    fluid = null;
-                    container = StackUtil.EMPTY;
-                } else {
-                    setFluid(container, fluid);
+            @Override public long extract(FluidVariant resource, long max, TransactionContext tx) {
+                StoragePreconditions.notBlankNotNegative(resource, max);
+                var current = context.getItemVariant();
+                if (!current.isOf(ItemFragileFluidContainer.this)) return 0;
+                var fluid = contents();
+                if (fluid.isEmpty() || !fluid.getFluidVariant().equals(resource)) return 0;
+                long removed = Math.min(max, fluid.getAmount());
+                if (removed <= 0) return 0;
+                try (var nested = tx.openNested()) {
+                    if (context.extract(current, 1, nested) != 1) return 0;
+                    if (removed < fluid.getAmount()) {
+                        var replacement = current.toStack();
+                        replacement.getOrCreateNbt().put("fluid", FluidStackBC.of(resource, fluid.getAmount() - removed).toNbt());
+                        if (context.insert(ItemVariant.of(replacement), 1, nested) != 1) return 0;
+                    }
+                    nested.commit(); return removed;
                 }
             }
-            return f;
-        }
-
-        @Override
-        public ItemStack getContainer() {
-            return container;
-        }
+            @Override public boolean isResourceBlank() { return contents().isEmpty(); }
+            @Override public FluidVariant getResource() { return contents().getFluidVariant(); }
+            @Override public long getAmount() { return contents().getAmount(); }
+            @Override public long getCapacity() { return supportsExtraction() ? MAX_FLUID_HELD : 0; }
+        };
     }
 }

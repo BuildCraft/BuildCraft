@@ -6,7 +6,8 @@
 
 package buildcraft.robotics;
 
-import net.minecraft.block.material.Material;
+import buildcraft.lib.compat.MaterialBC;
+import net.minecraft.block.AbstractBlock;
 
 import buildcraft.lib.registry.RegistrationHelper;
 
@@ -19,8 +20,9 @@ public class BCRoboticsBlocks {
     public static BlockZonePlanner zonePlanner;
 
     public static void preInit() {
-        zonePlanner = HELPER.addBlockAndItem(new BlockZonePlanner(Material.IRON, "block.zone_planner"));
+        zonePlanner = HELPER.addBlockAndItem("block.zone_planner", () -> new BlockZonePlanner(AbstractBlock.Settings.create().mapColor(net.minecraft.block.MapColor.IRON_GRAY)
+            .strength(5f,10f).sounds(net.minecraft.sound.BlockSoundGroup.METAL).requiresTool(), "block.zone_planner"));
 
-        HELPER.registerTile(TileZonePlanner.class, "tile.zone_planner");
+        HELPER.registerTile(TileZonePlanner.class, "tile.zone_planner", TileZonePlanner::new, zonePlanner);
     }
 }

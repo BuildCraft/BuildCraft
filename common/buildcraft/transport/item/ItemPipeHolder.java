@@ -2,87 +2,36 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
-
 package buildcraft.transport.item;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
-import gnu.trove.map.hash.TIntObjectHashMap;
-
-import net.minecraft.client.gui.FontRenderer;
-import net.minecraft.client.renderer.block.model.ModelResourceLocation;
-import net.minecraft.client.resources.I18n;
-import net.minecraft.client.util.ITooltipFlag;
-import net.minecraft.creativetab.CreativeTabs;
-import net.minecraft.item.EnumDyeColor;
 import net.minecraft.item.Item;
-import net.minecraft.item.ItemBlock;
+import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
-import net.minecraft.util.NonNullList;
-import net.minecraft.util.ResourceLocation;
-import net.minecraft.util.text.TextFormatting;
-import net.minecraft.world.World;
-
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
+import net.minecraft.block.Block;
+import net.minecraft.nbt.NbtElement;
+import net.minecraft.text.Text;
+import net.minecraft.util.DyeColor;
 
 import buildcraft.api.transport.pipe.IItemPipe;
-import buildcraft.api.transport.pipe.PipeApi;
 import buildcraft.api.transport.pipe.PipeDefinition;
 
-import buildcraft.lib.client.render.font.SpecialColourFontRenderer;
-import buildcraft.lib.item.IItemBuildCraft;
-import buildcraft.lib.misc.ColourUtil;
-import buildcraft.lib.misc.LocaleUtil;
-import buildcraft.lib.registry.TagManager;
+/** Native pipe placement with type-specific items and saved dye colours. Remake by FelixMantra. */
+public class ItemPipeHolder extends BlockItem implements IItemPipe {
 
-import buildcraft.transport.BCTransportBlocks;
+    public static final List<ItemPipeHolder> items = new ArrayList<>();
 
-public class ItemPipeHolder extends ItemBlock implements IItemBuildCraft, IItemPipe {
-    public final PipeDefinition definition;
-    private final String id;
-    private String unlocalizedName;
-    private CreativeTabs creativeTab;
+    private final PipeDefinition definition;
 
-    protected ItemPipeHolder(PipeDefinition definition, String tagId) {
-        super(BCTransportBlocks.pipeHolder);
+    public ItemPipeHolder(PipeDefinition definition) {
+        super(buildcraft.transport.BCTransportBlocks.pipeHolder, new Settings());
         this.definition = definition;
-        this.id = tagId;
-        this.setMaxDamage(0);
-        this.setHasSubtypes(true);
-        if (!"".equals(id)) {
-            init();
-        }
-    }
-
-    /** Creates a new {@link ItemPipeHolder} without requiring a tag. */
-    public static ItemPipeHolder create(PipeDefinition definition) {
-        return new ItemPipeHolder(definition, "");
-    }
-
-    /** Creates a new {@link ItemPipeHolder} with a tag that will be taken from {@link TagManager}. */
-    public static ItemPipeHolder createAndTag(PipeDefinition definition) {
-        ResourceLocation reg = definition.identifier;
-        String tagId = "item.pipe." + reg.getResourceDomain() + "." + reg.getResourcePath();
-        return new ItemPipeHolder(definition, tagId);
-    }
-
-    public ItemPipeHolder registerWithPipeApi() {
-        PipeApi.pipeRegistry.setItemForPipe(definition, this);
-        return this;
-    }
-
-    @Override
-    public void getSubItems(CreativeTabs tab, NonNullList<ItemStack> items) {
-        if (this.isInCreativeTab(tab)) {
-            items.add(new ItemStack(this));
-        }
-    }
-
-    @Override
-    public String id() {
-        return id;
     }
 
     @Override
@@ -90,79 +39,39 @@ public class ItemPipeHolder extends ItemBlock implements IItemBuildCraft, IItemP
         return definition;
     }
 
-    @Override
-    @SideOnly(Side.CLIENT)
-    public void addModelVariants(TIntObjectHashMap<ModelResourceLocation> variants) {
-        for (int i = 0; i <= 16; i++) {
-            variants.put(i, new ModelResourceLocation("buildcrafttransport:pipe_item#inventory"));
+    // Many pipe items share one block. There is no single correct Block.asItem() value.
+    @Override public void appendBlocks(Map<Block, Item> map, Item item) {}
+
+    @Override public String getTranslationKey() { return "item.buildcraft_pipe_" + definition.identifier.getPath() + ".name"; }
+
+    @Override public void appendTooltip(ItemStack stack,net.minecraft.world.World world,List<Text> lines,net.minecraft.client.item.TooltipContext context) {
+        super.appendTooltip(stack,world,lines,context);
+        if(definition==buildcraft.transport.BCTransportPipes.obsidianItem){
+            lines.add(Text.translatable("item.buildcrafttransport.obsidian.tip"));
+            lines.add(Text.literal("Remake by FelixMantra").formatted(net.minecraft.util.Formatting.GOLD));
+        }
+        if(definition==buildcraft.transport.BCTransportPipes.stripesItem){
+            lines.add(Text.translatable("item.buildcrafttransport.stripes.tip"));
+            lines.add(Text.literal("Remake by FelixMantra").formatted(net.minecraft.util.Formatting.GOLD));
         }
     }
 
-    @Override
-    public String getItemStackDisplayName(ItemStack stack) {
-        String colourComponent = "";
-        int meta = stack.getMetadata();
-        if (meta > 0 && meta <= 16) {
-            EnumDyeColor colour = EnumDyeColor.byMetadata(meta - 1);
-            colourComponent = ColourUtil.getTextFullTooltipSpecial(colour) + " ";
-        }
-        return colourComponent + super.getItemStackDisplayName(stack);
+    @Override public Text getName(ItemStack stack) {
+        DyeColor colour = getColour(stack);
+        Text name = super.getName(stack);
+        return colour == null ? name : Text.translatable("color.minecraft." + colour.getName()).append(" ").append(name);
     }
 
-    @Override
-    @SideOnly(Side.CLIENT)
-    public FontRenderer getFontRenderer(ItemStack stack) {
-        return SpecialColourFontRenderer.INSTANCE;
+    public static DyeColor getColour(ItemStack stack) {
+        var tag = stack.getNbt();
+        if (tag == null || !tag.contains("pipe_colour", NbtElement.NUMBER_TYPE)) return null;
+        int id = tag.getInt("pipe_colour");
+        return id >= 0 && id < 16 ? DyeColor.byId(id) : null;
     }
 
-    // ItemBlock overrides these to point to the block
-
-    @Override
-    public ItemBlock setUnlocalizedName(String unlocalizedName) {
-        this.unlocalizedName = "item." + unlocalizedName;
-        return this;
-    }
-
-    @Override
-    public String getUnlocalizedName() {
-        return unlocalizedName;
-    }
-
-    @Override
-    public String getUnlocalizedName(ItemStack stack) {
-        return unlocalizedName;
-    }
-
-    @Override
-    public Item setCreativeTab(CreativeTabs tab) {
-        creativeTab = tab;
-        return this;
-    }
-
-    @Override
-    public CreativeTabs getCreativeTab() {
-        return creativeTab;
-    }
-
-    // Misc usefulness
-
-    @Override
-    @SideOnly(Side.CLIENT)
-    public void addInformation(ItemStack stack, World world, List<String> tooltip, ITooltipFlag flag) {
-        String tipName = "tip." + unlocalizedName.replace(".name", "").replace("item.", "");
-        String localised = I18n.format(tipName);
-        if (!localised.equals(tipName)) {
-            tooltip.add(TextFormatting.GRAY + localised);
-        }
-        if (definition.flowType == PipeApi.flowFluids) {
-            PipeApi.FluidTransferInfo fti = PipeApi.getFluidTransferInfo(definition);
-            tooltip.add(LocaleUtil.localizeFluidFlow(fti.transferPerTick));
-        } else if (definition.flowType == PipeApi.flowPower) {
-            PipeApi.PowerTransferInfo pti = PipeApi.getPowerTransferInfo(definition);
-            tooltip.add(LocaleUtil.localizeMjFlow(pti.transferPerTick));
-        } else if (definition.flowType == PipeApi.flowRf && PipeApi.flowRf != null) {
-            PipeApi.RedstoneFluxTransferInfo pti = PipeApi.getRfTransferInfo(definition);
-            tooltip.add(pti.transferPerTick + " RF/t");//TODO: Locale!
-        }
+    public static ItemStack withColour(ItemStack stack, DyeColor colour) {
+        if (colour == null) stack.removeSubNbt("pipe_colour");
+        else stack.getOrCreateNbt().putInt("pipe_colour", colour.getId());
+        return stack;
     }
 }

@@ -2,44 +2,49 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
 package buildcraft.lib.tile.item;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
+import java.util.List;
+import java.util.ArrayList;
 
-import net.minecraft.crash.CrashReport;
-import net.minecraft.crash.CrashReportCategory;
+import net.fabricmc.fabric.api.transfer.v1.item.ItemVariant;
+import net.fabricmc.fabric.api.transfer.v1.storage.Storage;
+import net.fabricmc.fabric.api.transfer.v1.storage.StoragePreconditions;
+import net.fabricmc.fabric.api.transfer.v1.storage.base.CombinedStorage;
+import net.fabricmc.fabric.api.transfer.v1.storage.base.SingleSlotStorage;
+import net.fabricmc.fabric.api.transfer.v1.transaction.TransactionContext;
+import net.fabricmc.fabric.api.transfer.v1.transaction.base.SnapshotParticipant;
+
 import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.nbt.NBTTagList;
-import net.minecraft.util.NonNullList;
-import net.minecraft.util.ReportedException;
-
-import net.minecraftforge.common.util.Constants;
-import net.minecraftforge.common.util.INBTSerializable;
-import net.minecraftforge.items.IItemHandlerModifiable;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.nbt.NbtElement;
+import net.minecraft.nbt.NbtList;
+import net.minecraft.util.collection.DefaultedList;
 
 import buildcraft.api.core.IStackFilter;
 
-import buildcraft.lib.inventory.AbstractInvItemTransactor;
-import buildcraft.lib.misc.StackUtil;
 import buildcraft.lib.tile.item.StackInsertionFunction.InsertionResult;
 
-public class ItemHandlerSimple extends AbstractInvItemTransactor
-    implements IItemHandlerModifiable, IItemHandlerAdv, INBTSerializable<NBTTagCompound> {
-    // Function-called stuff (helpers etc)
+// TODO(R.Chen): Forge AbstractInvItemTransactor (IItemTransactor) dropped — re-add Transfer-API batch
+// insert/extract when the full item-handler layer is migrated.
+public class ItemHandlerSimple implements IItemHandlerAdv {
+
     private StackInsertionChecker checker;
     private StackInsertionFunction inserter;
 
     @Nullable
     private StackChangeCallback callback;
 
-    // Actual item stacks used
-    public final NonNullList<ItemStack> stacks;
+    public final DefaultedList<ItemStack> stacks;
 
-    // Transactor speedup (small)
     private int firstUsed = Integer.MAX_VALUE;
+    private int slotLimit = 64;
+    private SlotState[] transferSlots;
 
     public ItemHandlerSimple(int size) {
         this(size, (slot, stack) -> true, StackInsertionFunction.getDefaultInserter(), null);
@@ -56,7 +61,7 @@ public class ItemHandlerSimple extends AbstractInvItemTransactor
 
     public ItemHandlerSimple(int size, StackInsertionChecker checker, StackInsertionFunction insertionFunction,
         @Nullable StackChangeCallback callback) {
-        stacks = NonNullList.withSize(size, StackUtil.EMPTY);
+        stacks = DefaultedList.ofSize(size, ItemStack.EMPTY);
         this.checker = checker;
         this.inserter = insertionFunction;
         this.callback = callback;
@@ -72,33 +77,33 @@ public class ItemHandlerSimple extends AbstractInvItemTransactor
 
     public void setLimitedInsertor(int maxStackSize) {
         setInsertor(StackInsertionFunction.getInsertionFunction(maxStackSize));
+        slotLimit = Math.min(64, maxStackSize);
     }
 
     public void setCallback(StackChangeCallback callback) {
         this.callback = callback;
     }
 
-    @Override
-    public NBTTagCompound serializeNBT() {
-        NBTTagCompound nbt = new NBTTagCompound();
-        NBTTagList list = new NBTTagList();
+    public NbtCompound createNbt() { return serializeNBT(); }
+    public NbtCompound serializeNBT() {
+        NbtCompound nbt = new NbtCompound();
+        NbtList list = new NbtList();
         for (ItemStack stack : stacks) {
-            NBTTagCompound itemNbt = new NBTTagCompound();
-            stack.writeToNBT(itemNbt);
-            list.appendTag(itemNbt);
+            NbtCompound itemNbt = new NbtCompound();
+            stack.writeNbt(itemNbt);
+            list.add(itemNbt);
         }
-        nbt.setTag("items", list);
+        nbt.put("items", list);
         return nbt;
     }
 
-    @Override
-    public void deserializeNBT(NBTTagCompound nbt) {
-        NBTTagList list = nbt.getTagList("items", Constants.NBT.TAG_COMPOUND);
-        for (int i = 0; i < list.tagCount() && i < getSlots(); i++) {
-            setStackInternal(i, new ItemStack(list.getCompoundTagAt(i)));
+    public void deserializeNBT(NbtCompound nbt) {
+        NbtList list = nbt.getList("items", NbtElement.COMPOUND_TYPE);
+        for (int i = 0; i < list.size() && i < getSlots(); i++) {
+            setStackInternal(i, ItemStack.fromNbt(list.getCompound(i)));
         }
-        for (int i = list.tagCount(); i < getSlots(); i++) {
-            setStackInternal(i, StackUtil.EMPTY);
+        for (int i = list.size(); i < getSlots(); i++) {
+            setStackInternal(i, ItemStack.EMPTY);
         }
     }
 
@@ -112,51 +117,35 @@ public class ItemHandlerSimple extends AbstractInvItemTransactor
     }
 
     @Override
-    protected boolean isEmpty(int slot) {
-        if (badSlotIndex(slot)) return true;
-        return stacks.get(slot).isEmpty();
-    }
-
-    @Override
     @Nonnull
     public ItemStack getStackInSlot(int slot) {
-        if (badSlotIndex(slot)) return StackUtil.EMPTY;
-        return asValid(stacks.get(slot));
+        if (badSlotIndex(slot)) return ItemStack.EMPTY;
+        return stacks.get(slot);
     }
 
     @Override
     @Nonnull
     public ItemStack insertItem(int slot, @Nonnull ItemStack stack, boolean simulate) {
-        if (badSlotIndex(slot)) {
-            return stack;
-        }
+        if (badSlotIndex(slot)) return stack;
         if (canSet(slot, stack)) {
             ItemStack current = stacks.get(slot);
             if (!canSet(slot, current)) {
-                // A bit odd, but can happen if the filter changed
                 return stack;
             }
-            InsertionResult result = inserter.modifyForInsertion(slot, asValid(current.copy()), asValid(stack.copy()));
+            InsertionResult result = inserter.modifyForInsertion(slot, current.copy(), stack.copy());
             if (!canSet(slot, result.toSet)) {
-                // We have a bad inserter or checker, as they should not be conflicting
-                CrashReport report = new CrashReport("Inserting an item (buildcraft:ItemHandlerSimple)",
-                    new IllegalStateException("Conflicting Insertion!"));
-                CrashReportCategory cat = report.makeCategory("Inventory details");
-                cat.addCrashSection("Existing Item", current);
-                cat.addCrashSection("Inserting Item", stack);
-                cat.addCrashSection("To Set", result.toSet);
-                cat.addCrashSection("To Return", result.toReturn);
-                cat.addCrashSection("Slot", slot);
-                cat.addCrashSection("Checker", checker.getClass());
-                cat.addCrashSection("Inserter", inserter.getClass());
-                throw new ReportedException(report);
+                // TODO(R.Chen): replace with Yarn CrashReport when crash API is verified.
+                throw new IllegalStateException(
+                    "Conflicting Insertion! checker=" + checker.getClass() + " inserter=" + inserter.getClass()
+                        + " slot=" + slot + " existing=" + current + " inserting=" + stack
+                        + " toSet=" + result.toSet + " toReturn=" + result.toReturn);
             } else if (!simulate) {
                 setStackInternal(slot, result.toSet);
                 if (callback != null) {
                     callback.onStackChange(this, slot, current, result.toSet);
                 }
             }
-            return asValid(result.toReturn);
+            return result.toReturn;
         } else {
             return stack;
         }
@@ -164,93 +153,67 @@ public class ItemHandlerSimple extends AbstractInvItemTransactor
 
     @Override
     @Nonnull
-    protected ItemStack insert(int slot, @Nonnull ItemStack stack, boolean simulate) {
-        return insertItem(slot, stack, simulate);
-    }
-
-    @Override
-    @Nonnull
     public ItemStack extractItem(int slot, int amount, boolean simulate) {
-        if (badSlotIndex(slot)) return StackUtil.EMPTY;
-        // You can ALWAYS extract. if you couldn't then you could never take out items from anywhere
+        if (badSlotIndex(slot) || amount <= 0) return ItemStack.EMPTY;
         ItemStack current = stacks.get(slot);
-        if (current.isEmpty()) return StackUtil.EMPTY;
+        if (current.isEmpty()) return ItemStack.EMPTY;
         if (current.getCount() < amount) {
-            if (simulate) {
-                return asValid(current.copy());
-            }
-            setStackInternal(slot, StackUtil.EMPTY);
-            if (callback != null) {
-                callback.onStackChange(this, slot, current, StackUtil.EMPTY);
-            }
-            // no need to copy as we no longer have it
+            if (simulate) return current.copy();
+            setStackInternal(slot, ItemStack.EMPTY);
+            if (callback != null) callback.onStackChange(this, slot, current, ItemStack.EMPTY);
             return current;
         } else {
             ItemStack before = current;
             current = current.copy();
-            ItemStack split = current.splitStack(amount);
+            ItemStack split = current.split(amount);
             if (!simulate) {
-                if (current.getCount() <= 0) current = StackUtil.EMPTY;
+                if (current.getCount() <= 0) current = ItemStack.EMPTY;
                 setStackInternal(slot, current);
-                if (callback != null) {
-                    callback.onStackChange(this, slot, before, current);
-                }
+                if (callback != null) callback.onStackChange(this, slot, before, current);
             }
             return split;
         }
     }
 
-    @Override
+    // TODO(R.Chen): IStackFilter-based extract — migrate when Transfer-API item layer lands.
     @Nonnull
     protected ItemStack extract(int slot, IStackFilter filter, int min, int max, boolean simulate) {
-        if (badSlotIndex(slot)) return StackUtil.EMPTY;
+        if (badSlotIndex(slot)) return ItemStack.EMPTY;
         if (min <= 0) min = 1;
-        if (max < min) return StackUtil.EMPTY;
+        if (max < min) return ItemStack.EMPTY;
         ItemStack current = stacks.get(slot);
         ItemStack before = current.copy();
-        if (current.getCount() < min) return StackUtil.EMPTY;
-        if (filter.matches(asValid(current))) {
+        if (current.getCount() < min) return ItemStack.EMPTY;
+        if (filter.matches(current)) {
             if (simulate) {
-                ItemStack copy = current.copy();
-                return copy.splitStack(max);
+                return current.copy().split(max);
             }
-            ItemStack split = current.splitStack(max);
+            ItemStack split = current.split(max);
             if (current.getCount() <= 0) {
-                stacks.set(slot, StackUtil.EMPTY);
+                stacks.set(slot, ItemStack.EMPTY);
             }
-            if (callback != null) {
-                callback.onStackChange(this, slot, before, stacks.get(slot));
-            }
+            if (callback != null) callback.onStackChange(this, slot, before, stacks.get(slot));
             return split;
         }
-        return StackUtil.EMPTY;
+        return ItemStack.EMPTY;
     }
 
     @Override
     public void setStackInSlot(int slot, @Nonnull ItemStack stack) {
-        if (badSlotIndex(slot)) {
-            // Its safe to throw here
-            throw new IndexOutOfBoundsException("Slot index out of range: " + slot);
-        }
+        if (badSlotIndex(slot)) throw new IndexOutOfBoundsException("Slot index out of range: " + slot);
         ItemStack before = stacks.get(slot);
         setStackInternal(slot, stack);
-        if (callback != null) {
-            callback.onStackChange(this, slot, before, asValid(stack));
-        }
+        if (callback != null) callback.onStackChange(this, slot, before, stack);
     }
 
     @Override
     public final boolean canSet(int slot, @Nonnull ItemStack stack) {
-        ItemStack copied = asValid(stack);
-        if (copied.isEmpty()) {
-            return true;
-        }
-        return checker.canSet(slot, copied);
+        if (stack.isEmpty()) return true;
+        return checker.canSet(slot, stack);
     }
 
     private void setStackInternal(int slot, @Nonnull ItemStack stack) {
-        stacks.set(slot, asValid(stack));
-        // Transactor calc
+        stacks.set(slot, stack.isEmpty() ? ItemStack.EMPTY : stack);
         if (stack.isEmpty() && firstUsed == slot) {
             for (int s = firstUsed; s < getSlots(); s++) {
                 if (!stacks.get(s).isEmpty()) {
@@ -258,9 +221,7 @@ public class ItemHandlerSimple extends AbstractInvItemTransactor
                     break;
                 }
             }
-            if (firstUsed == slot) {
-                firstUsed = Integer.MAX_VALUE;
-            }
+            if (firstUsed == slot) firstUsed = Integer.MAX_VALUE;
         } else if (!stack.isEmpty() && firstUsed > slot) {
             firstUsed = slot;
         }
@@ -268,7 +229,95 @@ public class ItemHandlerSimple extends AbstractInvItemTransactor
 
     @Override
     public int getSlotLimit(int slot) {
-        return 64;
+        return slotLimit;
+    }
+
+    /** All side views share the same snapshots, so nested transfers can roll back across faces. */
+    public Storage<ItemVariant> asStorage(boolean insert, boolean extract) {
+        if (transferSlots == null) {
+            transferSlots = new SlotState[getSlots()];
+            for (int slot = 0; slot < getSlots(); slot++) transferSlots[slot] = new SlotState(slot);
+        }
+        List<SingleSlotStorage<ItemVariant>> views = new ArrayList<>();
+        for (SlotState slot : transferSlots) views.add(new TransferSlot(slot, insert, extract));
+        return new CombinedStorage<>(views);
+    }
+
+    private final class SlotState extends SnapshotParticipant<ItemStack> {
+        final int slot;
+        TransactionContext pendingRoot;
+
+        SlotState(int slot) { this.slot = slot; }
+
+        @Override protected ItemStack createSnapshot() { return stacks.get(slot).copy(); }
+        @Override protected void readSnapshot(ItemStack snapshot) { setStackInternal(slot, snapshot); }
+
+        void change(ItemStack stack, TransactionContext transaction) {
+            updateSnapshots(transaction);
+            TransactionContext root = transaction.getOpenTransaction(0);
+            if (pendingRoot != root) {
+                pendingRoot = root;
+                ItemStack before = stacks.get(slot).copy();
+                transaction.addOuterCloseCallback(result -> {
+                    pendingRoot = null;
+                    ItemStack after = stacks.get(slot);
+                    if (result.wasCommitted() && callback != null && !ItemStack.areEqual(before, after)) {
+                        callback.onStackChange(ItemHandlerSimple.this, slot, before, after);
+                    }
+                });
+            }
+            setStackInternal(slot, stack);
+        }
+    }
+
+    private final class TransferSlot implements SingleSlotStorage<ItemVariant> {
+        final SlotState state;
+        final boolean insert, extract;
+
+        TransferSlot(SlotState state, boolean insert, boolean extract) {
+            this.state = state;
+            this.insert = insert;
+            this.extract = extract;
+        }
+
+        @Override public boolean supportsInsertion() { return insert; }
+        @Override public boolean supportsExtraction() { return extract; }
+
+        @Override
+        public long insert(ItemVariant resource, long maxAmount, TransactionContext transaction) {
+            StoragePreconditions.notBlankNotNegative(resource, maxAmount);
+            if (!insert || maxAmount == 0) return 0;
+            ItemStack input = resource.toStack((int) Math.min(maxAmount, resource.getItem().getMaxCount()));
+            ItemStack current = stacks.get(state.slot);
+            if (!canSet(state.slot, input) || !canSet(state.slot, current)) return 0;
+            InsertionResult result = inserter.modifyForInsertion(state.slot, current.copy(), input.copy());
+            if (!canSet(state.slot, result.toSet)) throw new IllegalStateException("Conflicting insertion rules");
+            long accepted = input.getCount() - result.toReturn.getCount();
+            if (accepted > 0) state.change(result.toSet, transaction);
+            return accepted;
+        }
+
+        @Override
+        public long extract(ItemVariant resource, long maxAmount, TransactionContext transaction) {
+            StoragePreconditions.notBlankNotNegative(resource, maxAmount);
+            if (!extract || maxAmount == 0 || !resource.equals(getResource())) return 0;
+            ItemStack current = stacks.get(state.slot);
+            int taken = (int) Math.min(maxAmount, current.getCount());
+            if (taken > 0) {
+                ItemStack remaining = current.copy();
+                remaining.decrement(taken);
+                state.change(remaining, transaction);
+            }
+            return taken;
+        }
+
+        @Override public boolean isResourceBlank() { return stacks.get(state.slot).isEmpty(); }
+        @Override public ItemVariant getResource() { return ItemVariant.of(stacks.get(state.slot)); }
+        @Override public long getAmount() { return stacks.get(state.slot).getCount(); }
+        @Override public long getCapacity() {
+            ItemStack stack = stacks.get(state.slot);
+            return Math.min(getSlotLimit(state.slot), stack.isEmpty() ? 64 : stack.getMaxCount());
+        }
     }
 
     @Override

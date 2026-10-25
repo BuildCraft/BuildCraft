@@ -1,60 +1,53 @@
 /*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ * Copyright (c) 2017 SpaceToad and the BuildCraft team.
+ * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
  */
-
 package buildcraft.lib.fluid;
 
-import java.util.ArrayList;
-import java.util.List;
+import net.fabricmc.fabric.api.registry.FlammableBlockRegistry;
+import net.fabricmc.fabric.api.transfer.v1.fluid.*;
+import net.minecraft.block.*;
+import net.minecraft.item.*;
+import net.minecraft.registry.*;
+import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
+import net.minecraft.world.World;
 
-import net.minecraft.block.material.Material;
-import net.minecraft.client.renderer.block.statemap.StateMap;
-
-import net.minecraftforge.client.event.ModelBakeEvent;
-import net.minecraftforge.fluids.BlockFluidBase;
-import net.minecraftforge.fluids.FluidRegistry;
-import net.minecraftforge.fml.common.Loader;
-import net.minecraftforge.fml.common.LoaderState;
-import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
-import buildcraft.lib.registry.RegistrationHelper;
-
-public class FluidManager {
-
-    private static final RegistrationHelper HELPER = new RegistrationHelper();
-    private static final List<BCFluidBlock> fluidBlocks = new ArrayList<>();
-
-    /** Should only ever be called during pre-init */
+/** Registers a source/flowing pair, its world block, bucket and Transfer API attributes together. */
+public final class FluidManager {
+    private FluidManager() {}
     public static <F extends BCFluid> F register(F fluid) {
-
-        if (!Loader.instance().isInState(LoaderState.PREINITIALIZATION)) {
-            throw new IllegalStateException("Can only call this during pre-init!");
+        Identifier id = fluid.getId();
+        Identifier flowingId = new Identifier(id.getNamespace(), "flowing_" + id.getPath());
+        Identifier blockId = new Identifier(id.getNamespace(), "fluid_block_" + fluid.getBlockName());
+        Identifier bucketId = new Identifier(id.getNamespace(), id.getPath() + "_bucket");
+        if (Registries.FLUID.containsId(id) || Registries.FLUID.containsId(flowingId)
+                || Registries.BLOCK.containsId(blockId) || Registries.ITEM.containsId(bucketId)) {
+            throw new IllegalArgumentException("Duplicate fluid registration: " + id);
         }
-
-        FluidRegistry.registerFluid(fluid);
-
-        Material material = new BCMaterialFluid(fluid.getMapColour(), fluid.isFlammable());
-        BCFluidBlock block = new BCFluidBlock(fluid, material);
-        block.setRegistryName(Loader.instance().activeModContainer().getModId(), "fluid_block_" + fluid.getBlockName());
-        block.setUnlocalizedName("blockFluid_" + fluid.getBlockName());
-        block.setLightOpacity(fluid.getLightOpacity());
-        HELPER.addForcedBlock(block);
-        fluid.setBlock(block);
-        FluidRegistry.addBucketForFluid(fluid);
-        fluidBlocks.add(block);
+        Registry.register(Registries.FLUID, id, fluid);
+        Registry.register(Registries.FLUID, flowingId, fluid.getFlowing());
+        BCFluidBlock block = new BCFluidBlock(fluid, AbstractBlock.Settings.copy(Blocks.WATER)
+            .mapColor(fluid.getMapColour()).strength(100).dropsNothing());
+        BucketItem bucket = new BucketItem(fluid, new Item.Settings().recipeRemainder(Items.BUCKET).maxCount(1)) {
+            @Override public Text getName(ItemStack stack) {
+                return Text.translatable("item.buildcraftenergy.fluid_bucket", fluid.getName());
+            }
+        };
+        fluid.attach(block, bucket);
+        Registry.register(Registries.BLOCK, blockId, block);
+        Registry.register(Registries.ITEM, bucketId, bucket);
+        if (fluid.isFlammable()) FlammableBlockRegistry.getDefaultInstance().add(block, 200, 200);
+        FluidVariantAttributeHandler attributes = new FluidVariantAttributeHandler() {
+            @Override public Text getName(FluidVariant variant) { return fluid.getName(); }
+            @Override public int getTemperature(FluidVariant variant) { return fluid.getTemperature(); }
+            @Override public int getViscosity(FluidVariant variant, World world) {
+                return fluid.getTickRate(world) * FluidConstants.VISCOSITY_RATIO;
+            }
+            @Override public boolean isLighterThanAir(FluidVariant variant) { return fluid.isGaseous(); }
+        };
+        FluidVariantAttributes.register(fluid, attributes);
+        FluidVariantAttributes.register(fluid.getFlowing(), attributes);
         return fluid;
-    }
-
-    @SubscribeEvent
-    @SideOnly(Side.CLIENT)
-    public static void onModelBake(ModelBakeEvent event) {
-        for (BCFluidBlock fluid : fluidBlocks) {
-            event.getModelManager().getBlockModelShapes().registerBlockWithStateMapper(fluid,
-                new StateMap.Builder().ignore(BlockFluidBase.LEVEL).build());
-        }
     }
 }

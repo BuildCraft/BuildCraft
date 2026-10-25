@@ -13,20 +13,16 @@ import java.util.function.Predicate;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.entity.player.EntityPlayerMP;
-import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.text.TextFormatting;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.util.Formatting;
 
-import net.minecraftforge.fluids.Fluid;
-import net.minecraftforge.fluids.FluidStack;
+import net.minecraft.fluid.Fluid;
+import buildcraft.lib.compat.FluidStackBC;
 import net.minecraftforge.fluids.FluidTank;
-import net.minecraftforge.fluids.FluidUtil;
-import net.minecraftforge.fluids.capability.IFluidHandlerItem;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
 
 import buildcraft.api.core.IFluidFilter;
 import buildcraft.api.core.IFluidHandlerAdv;
@@ -34,11 +30,9 @@ import buildcraft.api.core.IFluidHandlerAdv;
 import buildcraft.lib.gui.ContainerBC_Neptune;
 import buildcraft.lib.gui.elem.ToolTip;
 import buildcraft.lib.gui.help.ElementHelpInfo;
-import buildcraft.lib.misc.InventoryUtil;
 import buildcraft.lib.misc.LocaleUtil;
-import buildcraft.lib.misc.SoundUtil;
-import buildcraft.lib.misc.StackUtil;
 import buildcraft.lib.net.PacketBufferBC;
+import buildcraft.lib.compat.FluidRegistryBC;
 import buildcraft.lib.net.cache.BuildCraftObjectCaches;
 import buildcraft.lib.net.cache.NetworkedFluidStackCache;
 import buildcraft.lib.tile.TileBC_Neptune;
@@ -61,10 +55,10 @@ public class Tank extends FluidTank implements IFluidHandlerAdv {
     private final String name;
 
     @Nonnull
-    private Predicate<FluidStack> filter;
+    private Predicate<FluidStackBC> filter;
 
     NetworkedFluidStackCache.Link clientFluid = null;
-    int clientAmount = 0;
+    long clientAmount = 0;
 
     public ElementHelpInfo helpInfo;
 
@@ -72,23 +66,24 @@ public class Tank extends FluidTank implements IFluidHandlerAdv {
 
     /** Creates a tank with the given name and capacity (in milli buckets) with no filter set (so any fluid can go into
      * the tank) */
-    public Tank(@Nonnull String name, int capacity, TileEntity tile) {
+    public Tank(@Nonnull String name, int capacity, BlockEntity tile) {
         this(name, capacity, tile, null);
     }
 
     /** Creates a tank with the given name and capacity (in milli buckets) with the specified filter set. If the filter
      * returns true for a given fluidstack then it will be allowed in the tank. The given fluidstack will NEVER be
      * null. */
-    public Tank(@Nonnull String name, int capacity, TileEntity tile, @Nullable Predicate<FluidStack> filter) {
+    public Tank(@Nonnull String name, int capacity, BlockEntity tile, @Nullable Predicate<FluidStackBC> filter) {
         super(capacity);
         this.name = name;
         this.tile = tile;
         this.filter = filter == null ? ((f) -> true) : filter;
+        storage.setFilter(variant -> this.filter.test(FluidStackBC.of(variant, 1)));
         helpInfo = new ElementHelpInfo("buildcraft.help.tank.title." + name, 0xFF_00_00_00 | name.hashCode(),
             DEFAULT_HELP_KEY);
     }
 
-    public void setFilter(Predicate<FluidStack> filter) {
+    public void setFilter(Predicate<FluidStackBC> filter) {
         if (filter == null) {
             throw new NullPointerException("filter");
         }
@@ -101,36 +96,37 @@ public class Tank extends FluidTank implements IFluidHandlerAdv {
     }
 
     public boolean isEmpty() {
-        FluidStack fluidStack = getFluid();
+        FluidStackBC fluidStack = getFluid();
         return fluidStack == null || fluidStack.amount <= 0;
     }
 
     public boolean isFull() {
-        FluidStack fluidStack = getFluid();
-        return fluidStack != null && fluidStack.amount >= getCapacity();
+        FluidStackBC fluidStack = getFluid();
+        return fluidStack != null && fluidStack.amount >= storage.getCapacity();
     }
 
     public Fluid getFluidType() {
-        FluidStack fluidStack = getFluid();
+        FluidStackBC fluidStack = getFluid();
         return fluidStack != null ? fluidStack.getFluid() : null;
     }
 
-    public NBTTagCompound serializeNBT() {
-        return writeToNBT(new NBTTagCompound());
+    public NbtCompound createNbt() { return serializeNBT(); }
+    public NbtCompound serializeNBT() {
+        return writeToNBT(new NbtCompound());
     }
 
-    @Override
-    public final NBTTagCompound writeToNBT(NBTTagCompound nbt) {
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public final NbtCompound writeToNBT(NbtCompound nbt) {
         super.writeToNBT(nbt);
         writeTankToNBT(nbt);
         return nbt;
     }
 
-    @Override
-    public final FluidTank readFromNBT(NBTTagCompound nbt) {
-        if (nbt.hasKey(name)) {
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public final FluidTank readFromNBT(NbtCompound nbt) {
+        if (nbt.contains(name)) {
             // Old style of saving + loading
-            NBTTagCompound tankData = nbt.getCompoundTag(name);
+            NbtCompound tankData = nbt.getCompound(name);
             super.readFromNBT(tankData);
             readTankFromNBT(tankData);
         } else {
@@ -142,11 +138,11 @@ public class Tank extends FluidTank implements IFluidHandlerAdv {
 
     /** Writes some additional information to the nbt, for example {@link SingleUseTank} will write out the filtering
      * fluid. */
-    protected void writeTankToNBT(NBTTagCompound nbt) {}
+    protected void writeTankToNBT(NbtCompound nbt) {}
 
     /** Reads some additional information to the nbt, for example {@link SingleUseTank} will read in the filtering
      * fluid. */
-    protected void readTankFromNBT(NBTTagCompound nbt) {}
+    protected void readTankFromNBT(NbtCompound nbt) {}
 
     public ToolTip getToolTip() {
         return toolTip;
@@ -154,27 +150,19 @@ public class Tank extends FluidTank implements IFluidHandlerAdv {
 
     protected void refreshTooltip() {
         toolTip.clear();
-        int amount = clientAmount;
-        FluidStack fluidStack = clientFluid == null ? null : clientFluid.get().copy();
-        if (fluidStack != null && amount > 0) {
-            toolTip.add(fluidStack.getLocalizedName());
-        }
-        toolTip.add(TextFormatting.GRAY + LocaleUtil.localizeFluidStaticAmount(amount, getCapacity()));
-        FluidStack serverFluid = getFluid();
-        if (serverFluid != null && serverFluid.amount > 0) {
-            toolTip.add(TextFormatting.RED + "BUG: Server-side fluid on client!");
-            toolTip.add(serverFluid.getLocalizedName());
-            toolTip.add(LocaleUtil.localizeFluidStaticAmount(serverFluid.amount, getCapacity()));
-        }
+        FluidStackBC fluidStack = getFluidForRender();
+        if (fluidStack != null && !fluidStack.isEmpty()) toolTip.add(fluidStack.getLocalizedName());
+        toolTip.add(Formatting.GRAY + LocaleUtil.localizeFluidStaticAmount(
+            buildcraft.lib.compat.BCFluidStorage.dropletsToMB(clientAmount), getCapacity()));
     }
 
     @Override
-    public boolean canFillFluidType(FluidStack fluid) {
+    public boolean canFillFluidType(FluidStackBC fluid) {
         return super.canFillFluidType(fluid) && fluid != null && filter.test(fluid);
     }
 
     @Override
-    public int fill(FluidStack resource, boolean doFill) {
+    public int fill(FluidStackBC resource, boolean doFill) {
         if (canFillFluidType(resource)) {
             return super.fill(resource, doFill);
         }
@@ -182,18 +170,17 @@ public class Tank extends FluidTank implements IFluidHandlerAdv {
     }
 
     @Override
-    public FluidStack drain(IFluidFilter drainFilter, int maxDrain, boolean doDrain) {
-        if (drainFilter == null) {
-            return null;
+    public long drain(IFluidFilter drainFilter, long maxDrain, boolean doDrain) {
+        if (drainFilter == null || maxDrain <= 0 || storage.isResourceBlank()
+            || !drainFilter.matches(storage.getResource(), maxDrain)) return 0;
+        try (var transaction = net.fabricmc.fabric.api.transfer.v1.transaction.Transaction.openOuter()) {
+            long drained = storage.extract(storage.getResource(), maxDrain, transaction);
+            if (doDrain) transaction.commit();
+            return drained;
         }
-        FluidStack currentFluid = getFluid();
-        if (currentFluid != null && drainFilter.matches(currentFluid)) {
-            return drain(maxDrain, doDrain);
-        }
-        return null;
     }
 
-    @Override
+    // @Override -- removed: method does not exist in Fabric 1.20.1
     protected void onContentsChanged() {
         super.onContentsChanged();
         if (tile instanceof TileBC_Neptune) {
@@ -207,6 +194,7 @@ public class Tank extends FluidTank implements IFluidHandlerAdv {
     }
 
     public String getContentsString() {
+        FluidStackBC fluid = getFluid();
         if (fluid != null) {
             return fluid.getLocalizedName() + LocaleUtil.localizeFluidStaticAmount(this);
         }
@@ -214,156 +202,79 @@ public class Tank extends FluidTank implements IFluidHandlerAdv {
     }
 
     public void writeToBuffer(PacketBufferBC buffer) {
+        FluidStackBC fluid = getFluid();
         if (fluid == null) {
             buffer.writeBoolean(false);
         } else {
             buffer.writeBoolean(true);
             buffer.writeInt(BuildCraftObjectCaches.CACHE_FLUIDS.server().store(fluid));
         }
-        buffer.writeInt(getFluidAmount());
+        buffer.writeVarLong(storage.getAmount());
     }
 
-    @SideOnly(Side.CLIENT)
+    @Environment(EnvType.CLIENT)
     public void readFromBuffer(PacketBufferBC buffer) {
         if (buffer.readBoolean()) {
             clientFluid = BuildCraftObjectCaches.CACHE_FLUIDS.client().retrieve(buffer.readInt());
         } else {
             clientFluid = null;
         }
-        clientAmount = buffer.readInt();
+        clientAmount = buffer.readVarLong();
+        if (clientAmount < 0 || clientAmount > storage.getCapacity()) throw new IllegalArgumentException("Invalid tank amount");
+        if (clientFluid == null) clientAmount = 0;
     }
 
-    public FluidStack getFluidForRender() {
+    public FluidStackBC getFluidForRender() {
         if (clientFluid == null) {
             return null;
         } else {
-            FluidStack stackBase = clientFluid.get();
-            return new FluidStack(stackBase, clientAmount);
+            FluidStackBC stackBase = clientFluid.get();
+            return FluidStackBC.of(stackBase.getFluidVariant(), clientAmount);
         }
     }
 
     public int getClientAmount() {
-        return clientAmount;
+        return (int) buildcraft.lib.compat.BCFluidStorage.dropletsToMB(clientAmount);
     }
 
     public String getDebugString() {
-        FluidStack f = getFluidForRender();
+        FluidStackBC f = getFluidForRender();
         if (f == null) f = getFluid();
-        return (f == null ? 0 : f.amount) + " / " + capacity + " mB of " + (f != null ? f.getFluid().getName() : "n/a");
+        return (f == null ? 0 : f.getAmountMB()) + " / " + capacity + " mB of " + (f != null ? FluidRegistryBC.getFluidName(f.getFluid()) : "n/a");
     }
 
     public void onGuiClicked(ContainerBC_Neptune container) {
-        EntityPlayer player = container.player;
-        ItemStack held = player.inventory.getItemStack();
-        if (held.isEmpty()) {
-            return;
-        }
-        ItemStack stack = transferStackToTank(container, held);
-        player.inventory.setItemStack(stack);
-        ((EntityPlayerMP) player).updateHeldItem();
-        player.inventoryContainer.detectAndSendChanges();
-        if (player.openContainer != null) {
-            player.openContainer.detectAndSendChanges();
-        }
+        PlayerEntity player = container.player;
+        var context = player.isCreative()
+            ? net.fabricmc.fabric.api.transfer.v1.context.ContainerItemContext.forCreativeInteraction(player, container.getCursorStack())
+            : net.fabricmc.fabric.api.transfer.v1.context.ContainerItemContext.ofPlayerCursor(player, container);
+        if (interact(context, player)) container.sendContentUpdates();
     }
 
-    /** Attempts to transfer the given stack to this tank.
-     *
-     * @return The left over item after attempting to add the stack to this tank. */
-    public ItemStack transferStackToTank(ContainerBC_Neptune container, ItemStack stack) {
-        EntityPlayer player = container.player;
-        // first try to fill this tank from the item
-
-        if (player.world.isRemote) {
-            return stack;
-        }
-
-        ItemStack original = stack;
-        ItemStack copy = stack.copy();
-        copy.setCount(1);
-        int space = capacity - getFluidAmount();
-
-        boolean isCreative = player.capabilities.isCreativeMode;
-        boolean isSurvival = !isCreative;
-
-        FluidGetResult result = map(copy, space);
-        if (result != null && result.fluidStack != null && result.fluidStack.amount > 0) {
-            if (isCreative) {
-                stack = copy;// so we don't change the stack held by the player.
-            }
-            int accepted = fill(result.fluidStack, false);
-            if (isCreative ? (accepted > 0) : (accepted == result.fluidStack.amount)) {
-                int reallyAccepted = fill(result.fluidStack, true);
-                if (reallyAccepted != accepted) {
-                    throw new IllegalStateException(
-                        "We seem to be buggy! (accepted = " + accepted + ", reallyAccepted = " + reallyAccepted + ")");
-                }
-                stack.shrink(1);
-                FluidStack fl = getFluid();
-                if (fl != null) {
-                    SoundUtil.playBucketEmpty(player.world, player.getPosition(), fl);
-                }
-                if (isSurvival) {
-                    if (stack.isEmpty()) {
-                        return result.itemStack;
-                    } else if (!result.itemStack.isEmpty()) {
-                        InventoryUtil.addToPlayer(player, result.itemStack);
-                        return stack;
-                    }
-                }
-                return original;
-            }
-        }
-        // Now try to drain the fluid into the item
-        IFluidHandlerItem fluidHandler = FluidUtil.getFluidHandler(copy);
-        if (fluidHandler == null) return stack;
-        FluidStack drained = drainInternal(capacity, false);
-        if (drained == null || drained.amount <= 0) return stack;
-        int filled = fluidHandler.fill(drained, true);
-        if (filled > 0) {
-            FluidStack reallyDrained = drainInternal(filled, true);
-            if ((reallyDrained == null || reallyDrained.amount != filled)) {
-                throw new IllegalStateException("Somehow drained differently than expected! ( drained = "//
-                    + drained + ", filled = " + filled + ", reallyDrained = " + reallyDrained + " )");
-            }
-            SoundUtil.playBucketFill(player.world, player.getPosition(), reallyDrained);
-            if (isSurvival) {
-                if (original.getCount() == 1) {
-                    return fluidHandler.getContainer();
-                } else {
-                    ItemStack stackContainer = fluidHandler.getContainer();
-                    if (!stackContainer.isEmpty()) {
-                        InventoryUtil.addToPlayer(player, stackContainer);
-                    }
-                    original.shrink(1);
-                    return original;
-                }
-            }
-        }
-        return stack;
+    public boolean interactInventorySlot(ContainerBC_Neptune container, net.minecraft.screen.slot.Slot slot) {
+        PlayerEntity player = container.player;
+        var slotStorage = net.fabricmc.fabric.api.transfer.v1.item.InventoryStorage.of(slot.inventory, null).getSlot(slot.getIndex());
+        var context = player.isCreative()
+            ? net.fabricmc.fabric.api.transfer.v1.context.ContainerItemContext.forCreativeInteraction(player, slot.getStack())
+            : net.fabricmc.fabric.api.transfer.v1.context.ContainerItemContext.ofPlayerSlot(player, slotStorage);
+        return interact(context, player);
     }
 
-    /** Maps the given stack to a fluid result.
-     * 
-     * @param stack The stack to map. This will ALWAYS have an {@link ItemStack#getCount()} of 1.
-     * @param space The maximum amount of fluid that can be accepted by this tank. */
-    protected FluidGetResult map(ItemStack stack, int space) {
-        IFluidHandlerItem fluidHandler = FluidUtil.getFluidHandler(stack.copy());
-        if (fluidHandler == null) return null;
-        FluidStack drained = fluidHandler.drain(space, true);
-        if (drained == null || drained.amount <= 0) return null;
-        ItemStack leftOverStack = fluidHandler.getContainer();
-        if (leftOverStack.isEmpty()) leftOverStack = StackUtil.EMPTY;
-        return new FluidGetResult(leftOverStack, drained);
+    protected boolean interact(net.fabricmc.fabric.api.transfer.v1.context.ContainerItemContext context, PlayerEntity player) {
+        return FluidTransfers.interact(this, context, player);
     }
 
-    public static class FluidGetResult {
-        public final ItemStack itemStack;
-        public final FluidStack fluidStack;
-
-        public FluidGetResult(ItemStack itemStack, FluidStack fluidStack) {
-            this.itemStack = itemStack;
-            this.fluidStack = fluidStack;
-        }
+    @Override public java.util.Iterator<net.fabricmc.fabric.api.transfer.v1.storage.StorageView<net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant>> iterator() {
+        return storage.iterator();
     }
+    @Override public long extract(net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant resource, long maxAmount,
+            net.fabricmc.fabric.api.transfer.v1.transaction.TransactionContext transaction) {
+        return storage.extract(resource, maxAmount, transaction);
+    }
+    @Override public long insert(net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant resource, long maxAmount,
+            net.fabricmc.fabric.api.transfer.v1.transaction.TransactionContext transaction) {
+        return storage.insert(resource, maxAmount, transaction);
+    }
+    @Override public boolean supportsInsertion() { return storage.supportsInsertion(); }
+    @Override public boolean supportsExtraction() { return storage.supportsExtraction(); }
 }

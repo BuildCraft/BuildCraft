@@ -1,465 +1,183 @@
 /*
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
- * If a copy of the MPL was not distributed with this file, You can obtain one at
- * https://mozilla.org/MPL/2.0/
+ * You can obtain a copy at https://mozilla.org/MPL/2.0/.
  */
-
 package buildcraft.lib.client.guide;
 
-import java.io.FileNotFoundException;
-import java.io.IOException;
-import java.io.InputStream;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Map.Entry;
-import java.util.Set;
-import java.util.concurrent.TimeUnit;
-
-import javax.annotation.Nonnull;
-import javax.annotation.Nullable;
-
-import com.google.common.base.Stopwatch;
-
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.resources.IResourceManager;
-import net.minecraft.client.resources.IResourceManagerReloadListener;
-import net.minecraft.client.resources.Language;
-import net.minecraft.item.Item;
+import java.util.*;
+import net.fabricmc.fabric.api.resource.SimpleSynchronousResourceReloadListener;
+import net.fabricmc.fabric.api.resource.ResourceReloadListenerKeys;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.item.ItemStack;
-import net.minecraft.profiler.Profiler;
-import net.minecraft.util.ResourceLocation;
-
-import buildcraft.api.core.BCDebugging;
+import net.minecraft.resource.ResourceManager;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.profiler.DummyProfiler;
 import buildcraft.api.core.BCLog;
-import buildcraft.api.registry.EventBuildCraftReload;
-import buildcraft.api.statements.IStatement;
-
 import buildcraft.lib.client.guide.data.JsonTypeTags;
-import buildcraft.lib.client.guide.entry.IEntryLinkConsumer;
-import buildcraft.lib.client.guide.entry.ItemStackValueFilter;
-import buildcraft.lib.client.guide.entry.PageEntry;
-import buildcraft.lib.client.guide.entry.PageValueType;
-import buildcraft.lib.client.guide.loader.IPageLoader;
-import buildcraft.lib.client.guide.loader.MarkdownPageLoader;
-import buildcraft.lib.client.guide.parts.GuidePageFactory;
-import buildcraft.lib.client.guide.parts.GuidePageStandInRecipes;
-import buildcraft.lib.client.guide.parts.contents.ContentsNode;
-import buildcraft.lib.client.guide.parts.contents.ContentsNodeGui;
-import buildcraft.lib.client.guide.parts.contents.GuidePageContents;
-import buildcraft.lib.client.guide.parts.contents.IContentsNode;
-import buildcraft.lib.client.guide.parts.contents.PageLink;
-import buildcraft.lib.client.guide.parts.contents.PageLinkNormal;
-import buildcraft.lib.client.guide.parts.recipe.GuideCraftingRecipes;
-import buildcraft.lib.client.guide.ref.GuideGroupManager;
-import buildcraft.lib.gui.ISimpleDrawable;
-import buildcraft.lib.guide.GuideBook;
-import buildcraft.lib.guide.GuideBookRegistry;
-import buildcraft.lib.guide.GuideContentsData;
+import buildcraft.lib.client.guide.entry.*;
+import buildcraft.lib.client.guide.loader.*;
+import buildcraft.lib.client.guide.parts.*;
+import buildcraft.lib.client.guide.parts.contents.*;
+import buildcraft.lib.guide.*;
 import buildcraft.lib.misc.ItemStackKey;
 import buildcraft.lib.misc.LocaleUtil;
-import buildcraft.lib.misc.ProfilerUtil;
-import buildcraft.lib.misc.data.ProfilerBC;
-import buildcraft.lib.misc.data.ProfilerBC.IProfilerSection;
-import buildcraft.lib.misc.search.ISuffixArray;
-import buildcraft.lib.misc.search.SimpleSuffixArray;
-import buildcraft.lib.misc.search.VanillaSuffixArray;
+import buildcraft.lib.misc.search.*;
+import buildcraft.lib.script.ReloadableRegistryManager;
 
-public enum GuideManager implements IResourceManagerReloadListener {
+/** Loads translated pages after script registries, then rebuilds the contents/search index. */
+public enum GuideManager implements SimpleSynchronousResourceReloadListener {
     INSTANCE;
-
     public static final String DEFAULT_LANG = "en_us";
-    public static final Map<String, IPageLoader> PAGE_LOADERS = new HashMap<>();
+    public static final boolean DEBUG = Boolean.getBoolean("buildcraft.guide.debug");
+    public static final Map<String, IPageLoader> PAGE_LOADERS = new LinkedHashMap<>();
     public static final GuideContentsData BOOK_ALL_DATA = new GuideContentsData(null);
-    public static final boolean DEBUG = BCDebugging.shouldDebugLog("lib.guide.loader");
-
-    private final List<PageEntry<?>> entries = new ArrayList<>();
-
-    /** The keys are the partial paths, not the full ones!
-     * <p>
-     * For example a partial path might be "buildcraftcore:wrench.md" and the */
-    private final Map<ResourceLocation, GuidePageFactory> pages = new HashMap<>();
-    private final Map<ItemStack, GuidePageFactory> generatedPages = new HashMap<>();
-
-    /** Internal use only! Use {@link #addChild(ResourceLocation, JsonTypeTags, PageLink)} instead! */
-    public ISuffixArray<PageLink> quickSearcher;
-    /** Every {@link PageLink} that has been added to {@link #quickSearcher}. */
-    private final Set<PageLink> pageLinksAdded = new HashSet<>();
+    static { PAGE_LOADERS.put("md", MarkdownPageLoader.INSTANCE); }
+    private final Map<Identifier, GuidePageFactory> pages = new HashMap<>();
+    private final Map<ItemStackKey, GuidePageFactory> generatedPages = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<GuideBook, Map<TypeOrder, ContentsNode>> contents = new HashMap<>();
-
-    /** Every object added to the guide. Generally this means {@link Item}'s and {@link IStatement}'s. */
     public final Set<Object> objectsAdded = new HashSet<>();
-
-    private boolean isInReload = false;
-
-    static {
-        PAGE_LOADERS.put("md", MarkdownPageLoader.INSTANCE);
+    public ISuffixArray<PageLink> quickSearcher = new SimpleSuffixArray<>();
+    private final Set<PageLink> indexed = new HashSet<>();
+    private Object recipeGeneration;
+    private int generation;
+    /** Native RecipeManager replaces its map on server synchronization, including /reload. */
+    public void tickRecipes() {
+        var client=MinecraftClient.getInstance();var handler=client.getNetworkHandler();
+        if(client.world==null||handler==null){recipeGeneration=null;return;}
+        Object current=((buildcraft.lib.recipe.RecipeGeneration)handler.getRecipeManager()).buildcraft$recipeGeneration();
+        if(current!=recipeGeneration)reload();
     }
+    public int getGeneration() { return generation; }
 
-    public void onRegistryReload(EventBuildCraftReload.FinishLoad event) {
-        if (isInReload) {
-            // We reload the book registry while reloading this registry, so we don't need to reload it twice.
-            // hang on... isn't this a bit hacky?
-            // I feel like we shouldn't allow reloading everything by default?
-            return;
-        }
-        if (event.manager.isLoadingAll()) {
-            return;
-        }
-        if (event.reloadingRegistries.contains(GuideBookRegistry.INSTANCE)) {
-            reload();
-        }
+    @Override public Identifier getFabricId() { return new Identifier("buildcraftlib", "guide"); }
+    @Override public Collection<Identifier> getFabricDependencies() {
+        return List.of(ReloadableRegistryManager.RESOURCE_PACKS.getFabricId(), ResourceReloadListenerKeys.LANGUAGES,
+            ResourceReloadListenerKeys.MODELS);
     }
-
-    @Override
-    public void onResourceManagerReload(IResourceManager resourceManager) {
-        reload(resourceManager);
-    }
-
-    public void reload() {
-        reload(Minecraft.getMinecraft().getResourceManager());
-    }
-
-    private void reload(IResourceManager resourceManager) {
-        if (isInReload) {
-            throw new IllegalStateException("Cannot reload while we are reloading!");
-        }
-        try {
-            isInReload = true;
-            reload0(resourceManager);
-        } finally {
-            isInReload = false;
-        }
-    }
-
-    private void reload0(IResourceManager resourceManager) {
-        Profiler prof = new Profiler();
-        prof.profilingEnabled = DEBUG;
-        prof.startSection("root");
-        prof.startSection("reload");
-        Stopwatch watch = Stopwatch.createStarted();
-
-        GuideGroupManager.get("lols", "hi");
-        prof.startSection("book_registry");
-        GuideBookRegistry.INSTANCE.reload();
-        prof.endStartSection("page_registry");
-        GuidePageRegistry.INSTANCE.reload();
-        prof.endStartSection("setup");
-        entries.clear();
-        // Don't add permanent as we need the resource domain
-        GuidePageRegistry manager = GuidePageRegistry.INSTANCE;
-        Map<GuideBook, Set<String>> domains = new HashMap<>();
-        domains.put(null, new HashSet<>());
-        for (GuideBook book : GuideBookRegistry.INSTANCE.getAllEntries()) {
-            domains.put(book, new HashSet<>());
-        }
-
-        prof.endStartSection("index_crafting");
-        GuideCraftingRecipes.INSTANCE.generateIndices();
-        prof.endStartSection("add_pages");
-
-        for (PageEntry<?> entry : manager.getAllEntries()) {
-            domains.get(null).add(entry.typeTags.domain);
-            GuideBook book = GuideBookRegistry.INSTANCE.getBook(entry.book.toString());
-            Set<String> domainSet = domains.get(book);
-            if (domainSet != null && book != null) {
-                domainSet.add(entry.typeTags.domain);
-            }
-            entries.add(entry);
-        }
-
-        prof.endStartSection("generate_books");
-        BOOK_ALL_DATA.generate(domains.get(null));
-        for (Entry<GuideBook, Set<String>> entry : domains.entrySet()) {
-            if (entry.getKey() == null) {
-                continue;
-            }
-            entry.getKey().data.generate(entry.getValue());
-        }
+    public void reload() { reload(MinecraftClient.getInstance().getResourceManager()); }
+    @Override public void reload(ResourceManager resources) {
+        var handler=MinecraftClient.getInstance().getNetworkHandler();
+        recipeGeneration=handler==null?null:((buildcraft.lib.recipe.RecipeGeneration)handler.getRecipeManager()).buildcraft$recipeGeneration();
         pages.clear();
-
-        prof.endStartSection("load_lang");
-        Language currentLanguage = Minecraft.getMinecraft().getLanguageManager().getCurrentLanguage();
-        String langCode;
-        if (currentLanguage == null) {
-            BCLog.logger.warn("Current language was null!");
-            langCode = DEFAULT_LANG;
-        } else {
-            langCode = currentLanguage.getLanguageCode();
-        }
-
-        // load the default ones
-        loadLangInternal(resourceManager, DEFAULT_LANG, prof);
-        // replace any existing with the new ones.
-
-        if (!DEFAULT_LANG.equals(langCode)) {
-            loadLangInternal(resourceManager, langCode, prof);
-        }
-
-        prof.endStartSection("contents_page");
-        generateContentsPage(prof);
-        prof.endSection();
-
-        watch.stop();
-        long time = watch.elapsed(TimeUnit.MICROSECONDS);
-        int p = entries.size();
-        int a = pages.size();
-        int e = p - a;
-        prof.endSection();
-        prof.endSection();
-        if (prof.profilingEnabled) {
-            BCLog.logger.info("[lib.guide] " + pageLinksAdded.size() + " search terms");
-            BCLog.logger.info(
-                "[lib.guide] Loaded " + p + " possible and " + a + " actual guide pages (" + e + " not found) in "
-                    + time / 1000 + "ms."
-            );
-            BCLog.logger.info("[lib.guide] Performance information for guide loading:");
-            ProfilerUtil.logProfilerResults(prof, "root", time * 1000);
-            BCLog.logger.info("[lib.guide] End of guide loading performance information. (" + time / 1000 + "ms)");
-        }
-    }
-
-    private void loadLangInternal(IResourceManager resourceManager, String lang, Profiler prof) {
-        ProfilerBC p = new ProfilerBC(prof);
-        main_iteration: for (Entry<ResourceLocation, PageEntry<?>> mapEntry : GuidePageRegistry.INSTANCE
-            .getReloadableEntryMap().entrySet()) {
-            ResourceLocation entryKey = mapEntry.getKey();
-            String domain = entryKey.getResourceDomain();
-            String path = "compat/buildcraft/guide/" + lang + "/" + entryKey.getResourcePath();
-
-            for (Entry<String, IPageLoader> entry : PAGE_LOADERS.entrySet()) {
-                ResourceLocation fLoc = new ResourceLocation(domain, path + "." + entry.getKey());
-
-                try (IProfilerSection s = p.start("get_resource"); InputStream stream = resourceManager.getResource(
-                    fLoc
-                ).getInputStream(); IProfilerSection l = p.start("load")) {
-                    GuidePageFactory factory = entry.getValue().loadPage(stream, entryKey, mapEntry.getValue(), prof);
-                    // put the original page in so that the different lang variants override it
-                    pages.put(entryKey, factory);
-                    if (GuideManager.DEBUG) {
-                        BCLog.logger.info("[lib.guide.loader] Loaded page '" + entryKey + "'.");
-                    }
-                    continue main_iteration;
-                } catch (FileNotFoundException f) {
-                    // Ignore it, we'll log this later
-                } catch (IOException io) {
-                    io.printStackTrace();
-                }
-            }
-
-            if (pages.containsKey(entryKey)) {
-                // We are overriding a different language so it's ok if we miss something.
-                continue;
-            }
-
-            String endings;
-            if (PAGE_LOADERS.size() == 1) {
-                endings = PAGE_LOADERS.keySet().iterator().next();
-            } else {
-                endings = PAGE_LOADERS.keySet().toString();
-            }
-            BCLog.logger.warn(
-                "[lib.guide.loader] Unable to load guide page '" + entryKey + "' (full path = '" + domain + ":" + path
-                    + "." + endings + "') because we couldn't find any of the valid paths in any resource pack!"
-            );
-        }
-    }
-
-    private void generateContentsPage(Profiler prof) {
-        prof.startSection("clear");
+        generatedPages.clear();
         objectsAdded.clear();
         contents.clear();
-        prof.endStartSection("setup");
-        genTypeMap(null);
+        indexed.clear();
+        quickSearcher = new SimpleSuffixArray<>();
+        loadLanguage(resources, DEFAULT_LANG);
+        String language = MinecraftClient.getInstance().getLanguageManager().getLanguage();
+        if (!DEFAULT_LANG.equals(language)) loadLanguage(resources, language);
+        Map<GuideBook, Set<String>> domains = new HashMap<>();
+        domains.put(null, new HashSet<>());
+        createBook(null);
         for (GuideBook book : GuideBookRegistry.INSTANCE.getAllEntries()) {
-            genTypeMap(book);
+            createBook(book);
+            domains.put(book, new HashSet<>());
         }
-        quickSearcher = false ? new VanillaSuffixArray<>() : new SimpleSuffixArray<>();
-        pageLinksAdded.clear();
-        prof.endStartSection("add_pages");
-
-        for (Entry<ResourceLocation, PageEntry<?>> mapEntry : GuidePageRegistry.INSTANCE.getReloadableEntryMap()
-            .entrySet()) {
-            ResourceLocation partialLocation = mapEntry.getKey();
-            GuidePageFactory entryFactory = GuideManager.INSTANCE.getFactoryFor(partialLocation);
-
-            PageEntry<?> entry = mapEntry.getValue();
-            String translatedTitle = entry.title;
-            ISimpleDrawable icon = entry.createDrawable();
-            PageLine line = new PageLine(icon, icon, 2, translatedTitle, true);
-
-            if (entryFactory != null) {
-                objectsAdded.add(entry.getBasicValue());
-                PageLinkNormal pageLink = new PageLinkNormal(line, true, entry.getTooltip(), entryFactory);
-                prof.startSection("add_child");
-                addChild(entry.book, entry.typeTags, pageLink);
-                prof.endSection();
-            }
+        for (var entry : GuidePageRegistry.INSTANCE.getReloadableEntryMap().entrySet()) {
+            PageEntry<?> value = entry.getValue();
+            domains.get(null).add(value.typeTags.domain);
+            GuideBook book = GuideBookRegistry.INSTANCE.getBook(value.book.toString());
+            if (book != null && domains.containsKey(book)) domains.get(book).add(value.typeTags.domain);
+            GuidePageFactory factory = pages.get(entry.getKey());
+            if (factory == null) continue;
+            objectsAdded.add(value.getBasicValue());
+            var icon = value.createDrawable();
+            var link = new PageLinkNormal(new PageLine(icon, icon, 2, value.title, true), true, value.getTooltip(), factory);
+            addChild(value.book, value.typeTags, link);
         }
-
-        prof.endStartSection("add_default");
-        ContentsNode othersRoot = new ContentsNode(LocaleUtil.localize("buildcraft.guide.contents.all_group"), 0);
-        for (Entry<GuideBook, Map<TypeOrder, ContentsNode>> bookEntry : contents.entrySet()) {
-            @Nullable
-            GuideBook book = bookEntry.getKey();
-            if (book != null && !book.appendAllEntries) {
-                continue;
-            }
-            for (ContentsNode root : bookEntry.getValue().values()) {
-                root.addChild(othersRoot);
-            }
+        for (var entry : domains.entrySet()) {
+            (entry.getKey() == null ? BOOK_ALL_DATA : entry.getKey().data).generate(entry.getValue());
         }
-        final IEntryLinkConsumer adder = (tags, page) -> {
-            assert tags.domain == null;
-            assert tags.subType == null;
-            prof.startSection("add_child");
-            if (pageLinksAdded.add(page)) {
-                quickSearcher.add(page, page.getSearchName());
-            }
-            String title = LocaleUtil.localize(tags.type);
-            IContentsNode subNode = othersRoot.getChild(title);
-            if (subNode instanceof ContentsNode) {
-                subNode.addChild(page);
-            } else if (subNode == null) {
-                ContentsNode subContents = new ContentsNode(title, 1);
-                othersRoot.addChild(subContents);
-                subContents.addChild(page);
-            } else {
-                throw new IllegalStateException("Unknown node type " + subNode.getClass());
-            }
-            prof.endSection();
-        };
+        ContentsNode others = new ContentsNode(LocaleUtil.localize("buildcraft.guide.contents.all_group"), 0);
+        for (var bookEntry : contents.entrySet()) {
+            if (bookEntry.getKey() == null || bookEntry.getKey().appendAllEntries)
+                bookEntry.getValue().values().forEach(root -> root.addChild(others));
+        }
         for (PageValueType<?> type : GuidePageRegistry.INSTANCE.types.values()) {
-            prof.startSection(type.getClass().getName().replace('.', '/'));
-            type.iterateAllDefault(adder, prof);
-            prof.endSection();
+            type.iterateAllDefault((tags, link) -> {
+                index(link);
+                String title = LocaleUtil.localize(tags.type);
+                ContentsNode node = (ContentsNode) others.getChild(title);
+                if (node == null) { node = new ContentsNode(title, 1); others.addChild(node); }
+                node.addChild(link);
+            }, DummyProfiler.INSTANCE);
         }
-
-        prof.endStartSection("generate_quick_search");
-        quickSearcher.generate(prof);
-
-        prof.endStartSection("sort");
-        for (Map<TypeOrder, ContentsNode> map : contents.values()) {
-            for (ContentsNode node : map.values()) {
-                node.sort();
-            }
-        }
-        prof.endSection();
+        for (var map : contents.values()) map.values().forEach(ContentsNode::sort);
+        quickSearcher.generate(DummyProfiler.INSTANCE);
+        generation++;
+        BCLog.logger.info("[lib.guide] Loaded {} guide pages and {} search entries", pages.size(), indexed.size());
     }
-
-    private void genTypeMap(GuideBook book) {
-        Map<TypeOrder, ContentsNode> map = new HashMap<>();
-        contents.put(book, map);
-        for (TypeOrder order : GuiGuide.SORTING_TYPES) {
-            map.put(order, new ContentsNode("root", -1));
-        }
-    }
-
-    private void addChild(ResourceLocation bookType, JsonTypeTags tags, PageLink page) {
-        if (pageLinksAdded.add(page)) {
-            quickSearcher.add(page, page.getSearchName());
-        }
-
-        for (Entry<GuideBook, Map<TypeOrder, ContentsNode>> bookEntry : contents.entrySet()) {
-            @Nullable
-            GuideBook book = bookEntry.getKey();
-
-            if (book != null && !book.name.equals(bookType)) {
-                continue;
-            }
-            Map<TypeOrder, ContentsNode> map = bookEntry.getValue();
-            for (Entry<TypeOrder, ContentsNode> entry : map.entrySet()) {
-                TypeOrder order = entry.getKey();
-                String[] ordered = tags.getOrdered(order);
-                ContentsNode[] nodePath = new ContentsNode[ordered.length];
-                ContentsNode node = entry.getValue();
-                for (int i = 0; i < ordered.length; i++) {
-                    String title = LocaleUtil.localize(ordered[i]);
-                    IContentsNode subNode = node.getChild(title);
-                    if (subNode instanceof ContentsNode) {
-                        node = (ContentsNode) subNode;
-                        nodePath[i] = node;
-                    } else if (subNode == null) {
-                        ContentsNode subContents = new ContentsNode(title, i);
-                        node.addChild(subContents);
-                        node = subContents;
-                        nodePath[i] = node;
-                    } else {
-                        throw new IllegalStateException("Unknown node type " + subNode.getClass());
-                    }
-                }
-                if (nodePath.length == 0) {
-                    node.addChild(page);
-                } else {
-                    nodePath[nodePath.length - 1].addChild(page);
+    private void loadLanguage(ResourceManager resources, String language) {
+        for (var entry : GuidePageRegistry.INSTANCE.getReloadableEntryMap().entrySet()) {
+            Identifier id = entry.getKey();
+            for (var loader : PAGE_LOADERS.entrySet()) {
+                Identifier path = new Identifier(id.getNamespace(), "compat/buildcraft/guide/" + language + "/"
+                    + id.getPath() + "." + loader.getKey());
+                var resource = resources.getResource(path);
+                if (resource.isEmpty()) continue;
+                try (var input = resource.get().getInputStream()) {
+                    GuidePageFactory page = loader.getValue().loadPage(input, id, entry.getValue(), DummyProfiler.INSTANCE);
+                    if (page != null) pages.put(id, page);
+                    break;
+                } catch (java.io.IOException | RuntimeException error) {
+                    BCLog.logger.warn("[lib.guide] Cannot load {}", path, error);
                 }
             }
         }
     }
-
-    @Nullable
-    public GuidePageFactory getFactoryFor(ResourceLocation partialLocation) {
-        return pages.get(partialLocation);
+    private void createBook(GuideBook book) {
+        Map<TypeOrder, ContentsNode> orders = new LinkedHashMap<>();
+        for (TypeOrder order : GuiGuide.SORTING_TYPES) orders.put(order, new ContentsNode("root", -1));
+        contents.put(book, orders);
     }
-
-    @Nullable
+    private void index(PageLink link) {
+        if (indexed.add(link)) quickSearcher.add(link, link.getSearchName());
+    }
+    private void addChild(Identifier book, JsonTypeTags tags, PageLink link) {
+        index(link);
+        for (var bookEntry : contents.entrySet()) {
+            if (bookEntry.getKey() != null && !bookEntry.getKey().name.equals(book)) continue;
+            for (var orderEntry : bookEntry.getValue().entrySet()) {
+                ContentsNode node = orderEntry.getValue();
+                String[] path = tags.getOrdered(orderEntry.getKey());
+                for (int depth = 0; depth < path.length; depth++) {
+                    String title = LocaleUtil.localize(path[depth]);
+                    ContentsNode child = (ContentsNode) node.getChild(title);
+                    if (child == null) { child = new ContentsNode(title, depth); node.addChild(child); }
+                    node = child;
+                }
+                node.addChild(link);
+            }
+        }
+    }
+    public GuidePageFactory getFactoryFor(Identifier id) { return pages.get(id); }
     public GuidePageFactory getFactoryFor(Object value) {
-        if (value instanceof ItemStackValueFilter) {
-            value = ((ItemStackValueFilter) value).stack.baseStack;
-        } else if (value instanceof ItemStackKey) {
-            value = ((ItemStackKey) value).baseStack;
-        }
-        if (value instanceof ItemStack) {
-            return getPageFor((ItemStack) value);
-        }
-        return getFactoryFor(getEntryFor(value));
+        if (value instanceof ItemStackValueFilter filter) value = filter.stack.baseStack;
+        if (value instanceof ItemStackKey key) value = key.baseStack;
+        if (value instanceof ItemStack stack) return getPageFor(stack);
+        return pages.get(getEntryFor(value));
     }
-
-    public static ResourceLocation getEntryFor(Object obj) {
-        for (Entry<ResourceLocation, PageEntry<?>> entry : GuidePageRegistry.INSTANCE.getReloadableEntryMap()
-            .entrySet()) {
-            if (entry.getValue().matches(obj)) {
-                return entry.getKey();
-            }
-        }
+    public static Identifier getEntryFor(Object value) {
+        for (var entry : GuidePageRegistry.INSTANCE.getReloadableEntryMap().entrySet())
+            if (entry.getValue().matches(value)) return entry.getKey();
         return null;
     }
-
-    @Nonnull
-    public GuidePageFactory getPageFor(@Nonnull ItemStack stack) {
-        // TODO: Make this generation much more flexible!
-        // (Basically return a stand-in page that contains groups, recipes, and all known info)
-        // Or should that be implicit for *all* pages? Yes?
-        // (Specifically all that extend [GuidePage] as that won't include the contents page)
-        // This implies merging GuidePage up into GuidePageEntry and deleting GuidePageStandInRecipes
-        // we will also need to ensure we don't generate groups or recipes multiple times.
-        // Although we do need to generate the info for it first and cache it?
-        // Also the "Recipes" chapter title needs a JEI integration button!
-        ResourceLocation entry = getEntryFor(stack);
-        if (entry != null) {
-            GuidePageFactory factory = getFactoryFor(entry);
-            if (factory != null) {
-                return factory;
-            }
-        }
-        // Create a dummy page for the stack
-        return generatedPages.computeIfAbsent(stack, GuidePageStandInRecipes::createFactory);
+    public GuidePageFactory getPageFor(ItemStack stack) {
+        GuidePageFactory page = pages.get(getEntryFor(stack));
+        if (page != null) return page;
+        ItemStack copy = stack.copyWithCount(1);
+        ItemStackKey key = new ItemStackKey(copy);
+        page = generatedPages.computeIfAbsent(key, ignored -> GuidePageStandInRecipes.createFactory(copy));
+        if (generatedPages.size() > 512) generatedPages.remove(generatedPages.keySet().iterator().next());
+        return page;
     }
-
-    public ContentsNodeGui getGuiContents(GuiGuide gui, GuidePageContents guidePageContents, TypeOrder sortingOrder) {
+    public ContentsNodeGui getGuiContents(GuiGuide gui, GuidePageContents page, TypeOrder order) {
         Map<TypeOrder, ContentsNode> map = contents.get(gui.book);
-        if (map == null) {
-            throw new IllegalStateException("Unknown book " + gui.book);
-        }
-        ContentsNode node = map.get(sortingOrder);
-        if (node == null) {
-            throw new IllegalStateException("Unknown sorting order " + sortingOrder);
-        }
+        if (map == null) { createBook(gui.book); map = contents.get(gui.book); }
+        ContentsNode node = map.get(order);
         node.resetVisibility();
-
         return new ContentsNodeGui(gui, node);
     }
 }

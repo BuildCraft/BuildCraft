@@ -6,11 +6,11 @@
 
 package buildcraft.lib.misc.data;
 
-import gnu.trove.list.array.TByteArrayList;
+import java.util.ArrayList;
 
 public class CompactingBitSet {
     public final int bits;
-    private final TByteArrayList bytes = new TByteArrayList();
+    private final ArrayList<Byte> bytes = new ArrayList<Byte>();
     private int bitIndex = 0;
 
     public CompactingBitSet(int bits) {
@@ -49,6 +49,10 @@ public class CompactingBitSet {
     }
 
     public byte[] getBytes() {
-        return bytes.toArray();
+        byte[] result = new byte[bytes.size()];
+        for (int i = 0; i < result.length; i++) {
+            result[i] = bytes.get(i);
+        }
+        return result;
     }
 }

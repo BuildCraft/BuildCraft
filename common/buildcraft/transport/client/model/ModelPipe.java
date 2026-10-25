@@ -1,99 +1,71 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. MPL-2.0. */
 package buildcraft.transport.client.model;
 
-import java.lang.ref.WeakReference;
 import java.util.List;
-
-import com.google.common.collect.ImmutableList;
-
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.block.model.BakedQuad;
-import net.minecraft.client.renderer.block.model.IBakedModel;
-import net.minecraft.client.renderer.block.model.ItemCameraTransforms;
-import net.minecraft.client.renderer.block.model.ItemOverrideList;
-import net.minecraft.client.renderer.texture.TextureAtlasSprite;
-import net.minecraft.util.BlockRenderLayer;
-import net.minecraft.util.EnumFacing;
-
-import net.minecraftforge.client.MinecraftForgeClient;
-import net.minecraftforge.common.property.IExtendedBlockState;
-
-import buildcraft.transport.block.BlockPipeHolder;
-import buildcraft.transport.client.model.PipeModelCacheAll.PipeAllCutoutKey;
-import buildcraft.transport.client.model.PipeModelCacheAll.PipeAllTranslucentKey;
-import buildcraft.transport.client.model.PipeModelCacheBase.PipeBaseCutoutKey;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import net.fabricmc.fabric.api.renderer.v1.RendererAccess;
+import net.fabricmc.fabric.api.renderer.v1.material.BlendMode;
+import net.fabricmc.fabric.api.renderer.v1.model.FabricBakedModel;
+import net.fabricmc.fabric.api.renderer.v1.render.RenderContext;
+import net.fabricmc.fabric.api.rendering.data.v1.RenderAttachedBlockView;
+import net.minecraft.block.BlockState;
+import net.minecraft.client.render.model.BakedModel;
+import net.minecraft.client.render.model.BakedQuad;
+import net.minecraft.client.texture.Sprite;
+import net.minecraft.client.util.SpriteIdentifier;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.random.Random;
+import net.minecraft.world.BlockRenderView;
+import buildcraft.api.transport.pipe.PipeDefinition;
+import buildcraft.api.transport.pipe.PipeFaceTex;
+import buildcraft.lib.client.model.ModelItemSimple;
 import buildcraft.transport.client.model.key.PipeModelKey;
-import buildcraft.transport.tile.TilePipeHolder;
+import buildcraft.transport.item.ItemPipeHolder;
 
-public enum ModelPipe implements IBakedModel {
-    INSTANCE;
-
-    @Override
-    public List<BakedQuad> getQuads(IBlockState state, EnumFacing side, long rand) {
-        if (side != null) {
-            return ImmutableList.of();
-        }
-
-        TilePipeHolder tile = null;
-        if (state instanceof IExtendedBlockState) {
-            IExtendedBlockState ext = (IExtendedBlockState) state;
-            WeakReference<TilePipeHolder> ref = ext.getValue(BlockPipeHolder.PROP_TILE);
-            if (ref != null) {
-                tile = ref.get();
-            }
-        }
-
-        BlockRenderLayer layer = MinecraftForgeClient.getRenderLayer();
-
-        if (tile == null || tile.getPipe() == null) {
-            if (layer == BlockRenderLayer.TRANSLUCENT) {
-                return ImmutableList.of();
-            }
-            return PipeModelCacheBase.cacheCutout.bake(new PipeBaseCutoutKey(PipeModelKey.DEFAULT_KEY));
-        }
-
-        if (layer == BlockRenderLayer.TRANSLUCENT) {
-            PipeAllTranslucentKey realKey = new PipeAllTranslucentKey(tile);
-            return PipeModelCacheAll.cacheTranslucent.bake(realKey);
-        } else {
-            PipeAllCutoutKey realKey = new PipeAllCutoutKey(tile);
-            return PipeModelCacheAll.cacheCutout.bake(realKey);
-        }
+/** Native renderer uses immutable render attachments; each resource reload gets a fresh atlas and cache. */
+public final class ModelPipe extends ModelItemSimple implements FabricBakedModel {
+    private final PipeDefinition itemDefinition;
+    private final PipeBaseModelGenStandard geometry;
+    private final PipeModelKey fallbackKey;
+    private final Map<PipeModelKey, PipeBaseModelGenStandard.Geometry> cache = new java.util.LinkedHashMap<>(64, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<PipeModelKey, PipeBaseModelGenStandard.Geometry> entry) { return size() > 512; }
+    };
+    public ModelPipe(BakedModel fallback, PipeDefinition itemDefinition, Function<SpriteIdentifier, Sprite> textures) {
+        super(List.of(), fallback.getTransformation(), true);
+        this.itemDefinition = itemDefinition;
+        geometry = new PipeBaseModelGenStandard(textures);
+        fallbackKey = itemKey(itemDefinition == null ? buildcraft.transport.BCTransportPipes.structure : itemDefinition, null);
     }
-
-    @Override
-    public boolean isAmbientOcclusion() {
-        return false;
+    public static PipeModelKey itemKey(PipeDefinition def, net.minecraft.util.DyeColor colour) {
+        var sides = new PipeFaceTex[] {def.itemModelBottom, def.itemModelTop, def.itemModelCenter, def.itemModelCenter, def.itemModelCenter, def.itemModelCenter};
+        return new PipeModelKey(def, def.itemModelCenter, sides, new float[] {0.25f, 0.25f, 0, 0, 0, 0}, def.canBeColoured ? colour : null);
     }
-
-    @Override
-    public boolean isGui3d() {
-        return false;
+    public synchronized PipeBaseModelGenStandard.Geometry getGeometry(PipeModelKey key) {
+        return cache.computeIfAbsent(key, geometry::bake);
     }
-
-    @Override
-    public boolean isBuiltInRenderer() {
-        return false;
+    @Override public List<BakedQuad> getQuads(BlockState state, Direction face, Random random) {
+        return face == null ? getGeometry(fallbackKey).all() : List.of();
     }
-
-    @Override
-    public TextureAtlasSprite getParticleTexture() {
-        return Minecraft.getMinecraft().getTextureMapBlocks().getMissingSprite();
+    @Override public Sprite getParticleSprite() { return geometry.getItemSprites(fallbackKey.definition)[fallbackKey.definition.itemTextureCenter]; }
+    @Override public boolean isSideLit() { return true; }
+    @Override public boolean isVanillaAdapter() { return false; }
+    @Override public void emitBlockQuads(BlockRenderView world, BlockState state, BlockPos pos, Supplier<Random> random, RenderContext context) {
+        Object data = world instanceof RenderAttachedBlockView attached ? attached.getBlockEntityRenderAttachment(pos) : null;
+        if (data instanceof PipeModelKey key) emit(getGeometry(key), context);
     }
-
-    @Override
-    public ItemCameraTransforms getItemCameraTransforms() {
-        return ItemCameraTransforms.DEFAULT;
+    @Override public void emitItemQuads(ItemStack stack, Supplier<Random> random, RenderContext context) {
+        if (itemDefinition != null) emit(getGeometry(itemKey(itemDefinition, ItemPipeHolder.getColour(stack))), context);
     }
-
-    @Override
-    public ItemOverrideList getOverrides() {
-        return ItemOverrideList.NONE;
+    private static void emit(PipeBaseModelGenStandard.Geometry geometry, RenderContext context) {
+        var renderer = RendererAccess.INSTANCE.getRenderer();
+        var cutout = renderer.materialFinder().blendMode(BlendMode.CUTOUT).find();
+        var translucent = renderer.materialFinder().blendMode(BlendMode.TRANSLUCENT).find();
+        var emitter = context.getEmitter();
+        for (var quad : geometry.cutout()) emitter.fromVanilla(quad, cutout, null).emit();
+        for (var quad : geometry.translucent()) emitter.fromVanilla(quad, translucent, null).emit();
     }
 }

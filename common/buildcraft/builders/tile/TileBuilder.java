@@ -1,8 +1,5 @@
-/*
- * Copyright (c) 2016 SpaceToad and the BuildCraft team
- * 
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+/* Copyright (c) 2016 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0
+ * Remake by FelixMantra
  */
 package buildcraft.builders.tile;
 
@@ -10,50 +7,32 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
-import java.util.stream.Collectors;
-
-import javax.annotation.Nonnull;
-
-import com.google.common.collect.ImmutableList;
-
-import net.minecraft.entity.EntityLivingBase;
+import net.fabricmc.fabric.api.transfer.v1.item.ItemVariant;
+import net.fabricmc.fabric.api.transfer.v1.storage.Storage;
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.entity.BlockEntityType;
+import net.minecraft.entity.LivingEntity;
 import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.nbt.NBTUtil;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.ITickable;
-import net.minecraft.util.ResourceLocation;
-import net.minecraft.util.Rotation;
-import net.minecraft.util.math.AxisAlignedBB;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.BlockRotation;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
 import net.minecraft.world.World;
-
-import net.minecraftforge.fluids.Fluid;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-import net.minecraftforge.items.IItemHandlerModifiable;
-
 import buildcraft.api.core.EnumPipePart;
 import buildcraft.api.core.IPathProvider;
 import buildcraft.api.enums.EnumOptionalSnapshotType;
 import buildcraft.api.enums.EnumSnapshotType;
 import buildcraft.api.inventory.IItemTransactor;
-import buildcraft.api.mj.MjAPI;
-import buildcraft.api.mj.MjBattery;
-import buildcraft.api.mj.MjCapabilityHelper;
+import buildcraft.api.mj.*;
 import buildcraft.api.tiles.IDebuggable;
-
+import buildcraft.builders.block.BlockBuilder;
+import buildcraft.builders.item.ItemSnapshot;
+import buildcraft.builders.snapshot.*;
 import buildcraft.lib.block.BlockBCBase_Neptune;
 import buildcraft.lib.fluid.Tank;
 import buildcraft.lib.fluid.TankManager;
-import buildcraft.lib.misc.AdvancementUtil;
-import buildcraft.lib.misc.BoundingBoxUtil;
-import buildcraft.lib.misc.CapUtil;
-import buildcraft.lib.misc.MessageUtil;
-import buildcraft.lib.misc.NBTUtilBC;
+import buildcraft.lib.inventory.StorageItemTransactor;
 import buildcraft.lib.misc.PositionUtil;
 import buildcraft.lib.misc.data.Box;
 import buildcraft.lib.misc.data.IdAllocator;
@@ -61,415 +40,334 @@ import buildcraft.lib.mj.MjBatteryReceiver;
 import buildcraft.lib.net.MessageManager;
 import buildcraft.lib.net.PacketBufferBC;
 import buildcraft.lib.tile.TileBC_Neptune;
+import buildcraft.lib.tile.TickingBlockEntity;
 import buildcraft.lib.tile.item.ItemHandlerManager.EnumAccess;
 import buildcraft.lib.tile.item.ItemHandlerSimple;
 
-import buildcraft.builders.BCBuildersItems;
-import buildcraft.builders.item.ItemSnapshot;
-import buildcraft.builders.snapshot.Blueprint;
-import buildcraft.builders.snapshot.BlueprintBuilder;
-import buildcraft.builders.snapshot.GlobalSavedDataSnapshots;
-import buildcraft.builders.snapshot.ITileForBlueprintBuilder;
-import buildcraft.builders.snapshot.ITileForTemplateBuilder;
-import buildcraft.builders.snapshot.Snapshot;
-import buildcraft.builders.snapshot.SnapshotBuilder;
-import buildcraft.builders.snapshot.Template;
-import buildcraft.builders.snapshot.TemplateBuilder;
-
 public class TileBuilder extends TileBC_Neptune
-    implements ITickable, IDebuggable, ITileForTemplateBuilder, ITileForBlueprintBuilder {
+        implements TickingBlockEntity, IDebuggable, ITileForTemplateBuilder, ITileForBlueprintBuilder {
     public static final IdAllocator IDS = TileBC_Neptune.IDS.makeChild("builder");
     public static final int NET_CAN_EXCAVATE = IDS.allocId("CAN_EXCAVATE");
-    public static final int NET_SNAPSHOT_TYPE = IDS.allocId("SNAPSHOT_TYPE");
-    private static final ResourceLocation ADVANCEMENT = new ResourceLocation("buildcraftbuilders:paving_the_way");
-
-    public final ItemHandlerSimple invSnapshot =
-        itemManager
-            .addInvHandler("snapshot", 1,
-                (slot, stack) -> stack.getItem() instanceof ItemSnapshot
-                    && ItemSnapshot.EnumItemSnapshotType.getFromStack(stack).used,
-                EnumAccess.BOTH, EnumPipePart.VALUES);
-    public final ItemHandlerSimple invResources =
-        itemManager.addInvHandler("resources", 27, EnumAccess.BOTH, EnumPipePart.VALUES);
-
+    public static final int NET_WORK = IDS.allocId("WORK");
+    private static final int MAX_PATH_POINTS = 256, MAX_PATH_STEPS = 65536;
+    public final ItemHandlerSimple invSnapshot = itemManager.addInvHandler("snapshot", 1,
+        (slot, stack) -> stack.getItem() instanceof ItemSnapshot item && item.getHeader(stack) != null, EnumAccess.BOTH, EnumPipePart.VALUES);
+    public final ItemHandlerSimple invResources = itemManager.addInvHandler("resources", 27, EnumAccess.BOTH, EnumPipePart.VALUES);
+    private final Storage<ItemVariant> resourceStorage = invResources.asStorage(true, true);
+    private final IItemTransactor resources = new StorageItemTransactor(resourceStorage);
     private final MjBattery battery = new MjBattery(16000 * MjAPI.MJ);
-    private boolean canExcavate = true;
+    private final buildcraft.lib.mj.BoundedTileMjReceiver receiver = new buildcraft.lib.mj.BoundedTileMjReceiver(this,battery);
+    public final TemplateBuilder templateBuilder = new TemplateBuilder(this);
+    public final BlueprintBuilder blueprintBuilder = new BlueprintBuilder(this);
+    public EnumSnapshotType snapshotType;
+    public List<BlockPos> path = List.of();
+    private List<BlockPos> basePositions = List.of();
+    private int pathIndex;
+    private boolean invalidSavedPath;
+    private boolean canExcavate = true, finished, initialize = true, snapshotChanged;
+    private Template.BuildingInfo templateInfo;
+    private Blueprint.BuildingInfo blueprintInfo;
+    private Snapshot snapshot;
+    private final Box currentBox = new Box();
+    private NbtCompound savedWork;
+    private int clientToBreak, clientToPlace, clientEntities;
+    private List<BlueprintBuilder.Material> clientMaterials = List.of();
+    private int clientPathCount=1;
+    private boolean readingGuiData;
+    private List<SnapshotBuilder.RenderWork> renderWork=List.of();
 
-    /** Stores the real path - just a few block positions. */
-    public List<BlockPos> path = null;
-    /** Stores the real path plus all possible block positions inbetween. */
-    private List<BlockPos> basePoses = new ArrayList<>();
-    private int currentBasePosIndex = 0;
-    private Snapshot snapshot = null;
-    public EnumSnapshotType snapshotType = null;
-    private Template.BuildingInfo templateBuildingInfo = null;
-    private Blueprint.BuildingInfo blueprintBuildingInfo = null;
-    @SuppressWarnings("WeakerAccess")
-    public TemplateBuilder templateBuilder = new TemplateBuilder(this);
-    @SuppressWarnings("WeakerAccess")
-    public BlueprintBuilder blueprintBuilder = new BlueprintBuilder(this);
-    private Box currentBox = new Box();
-    private Rotation rotation = null;
-
-    private boolean isDone = false;
-
-    public TileBuilder() {
-        for (int i = 1; i <= 4; i++) {
-            tankManager.add(new Tank("tank" + i, Fluid.BUCKET_VOLUME * 8, this) {
-                @Override
-                protected void onContentsChanged() {
-                    super.onContentsChanged();
-                    Optional.ofNullable(getBuilder()).ifPresent(SnapshotBuilder::resourcesChanged);
-                }
-            });
+    public TileBuilder(BlockEntityType<?> type, BlockPos pos, BlockState state) {
+        super(type, pos, state);
+        invSnapshot.setLimitedInsertor(1);
+        for (int i = 1; i <= 4; i++) tankManager.add(new Tank("tank" + i, 8000, this));
+    }
+    @Override public IMjConnector getMjConnector(Direction side) { return isStorageAvailable()?receiver:null; }
+    @Override public IdAllocator getIdAllocator() { return IDS; }
+    @Override public void onLoad() {
+        super.onLoad();
+        if (isStorageAvailable() && !world.isClient) initializePlan();
+    }
+    private void initializePlan() {
+        if (!initialize) return;
+        rebuildPath();
+        loadSelected(false);
+        initialize = false;
+        snapshotChanged = false;
+        if (savedWork != null && getBuilder() != null) {
+            getBuilder().deserializeNBT(savedWork);
+            savedWork = null;
         }
-        caps.addProvider(new MjCapabilityHelper(new MjBatteryReceiver(battery)));
-        caps.addCapabilityInstance(CapUtil.CAP_FLUIDS, tankManager, EnumPipePart.VALUES);
+        // Re-survey the current plan after load; material/entity counters are derived from the world.
+        if(getBuilder()!=null)finished=false;
     }
-
-    @Override
-    public IdAllocator getIdAllocator() {
-        return IDS;
-    }
-
-    @Override
-    protected void onSlotChange(IItemHandlerModifiable handler, int slot, @Nonnull ItemStack before,
-        @Nonnull ItemStack after) {
-        if (!world.isRemote) {
-            if (handler == invSnapshot) {
-                currentBasePosIndex = 0;
-                snapshot = null;
-                if (after.getItem() instanceof ItemSnapshot) {
-                    Snapshot.Header header = BCBuildersItems.snapshot.getHeader(after);
-                    if (header != null) {
-                        Snapshot newSnapshot = GlobalSavedDataSnapshots.get(world).getSnapshot(header.key);
-                        if (newSnapshot != null) {
-                            snapshot = newSnapshot;
-                        }
-                    }
-                }
-                updateSnapshot(true);
-                sendNetworkUpdate(NET_SNAPSHOT_TYPE);
-            }
-            if (handler == invResources) {
-                Optional.ofNullable(getBuilder()).ifPresent(SnapshotBuilder::resourcesChanged);
-            }
-        }
-        super.onSlotChange(handler, slot, before, after);
-    }
-
-    @Override
-    public void validate() {
-        super.validate();
-        templateBuilder.validate();
-        blueprintBuilder.validate();
-    }
-
-    @Override
-    public void invalidate() {
-        super.invalidate();
-        templateBuilder.invalidate();
-        blueprintBuilder.invalidate();
-    }
-
-    private void updateSnapshot(boolean canGetFacing) {
-        Optional.ofNullable(getBuilder()).ifPresent(SnapshotBuilder::cancel);
-        if (snapshot != null && getCurrentBasePos() != null) {
-            snapshotType = snapshot.getType();
-            if (canGetFacing) {
-                rotation = Arrays.stream(Rotation.values()).filter(r -> r.rotate(snapshot.facing) == world
-                    .getBlockState(pos).getValue(BlockBCBase_Neptune.PROP_FACING)).findFirst().orElse(null);
-            }
-            if (snapshot.getType() == EnumSnapshotType.TEMPLATE) {
-                templateBuildingInfo = ((Template) snapshot).new BuildingInfo(getCurrentBasePos(), rotation);
-            }
-            if (snapshot.getType() == EnumSnapshotType.BLUEPRINT) {
-                blueprintBuildingInfo = ((Blueprint) snapshot).new BuildingInfo(getCurrentBasePos(), rotation);
-            }
-            currentBox = Optional.ofNullable(getBuildingInfo()).map(buildingInfo -> buildingInfo.box).orElse(null);
-            Optional.ofNullable(getBuilder()).ifPresent(SnapshotBuilder::updateSnapshot);
-        } else {
-            snapshotType = null;
-            rotation = null;
-            templateBuildingInfo = null;
-            blueprintBuildingInfo = null;
-            currentBox = null;
-        }
-        if (currentBox == null) {
-            currentBox = new Box();
-        }
-    }
-
-    private void updateBasePoses() {
-        basePoses.clear();
-        if (path != null) {
-            int max = path.size() - 1;
-            // Create a list of all the possible block positions on the path that could be used
-            basePoses.add(path.get(0));
-            for (int i = 1; i <= max; i++) {
-                basePoses.addAll(PositionUtil.getAllOnPath(path.get(i - 1), path.get(i)));
-            }
-        } else {
-            basePoses.add(pos.offset(world.getBlockState(pos).getValue(BlockBCBase_Neptune.PROP_FACING).getOpposite()));
-        }
-    }
-
-    private BlockPos getCurrentBasePos() {
-        return currentBasePosIndex < basePoses.size() ? basePoses.get(currentBasePosIndex) : null;
-    }
-
-    @Override
-    public void onPlacedBy(EntityLivingBase placer, ItemStack stack) {
+    @Override public void onPlacedBy(LivingEntity placer, ItemStack stack) {
         super.onPlacedBy(placer, stack);
-        EnumFacing facing = world.getBlockState(pos).getValue(BlockBCBase_Neptune.PROP_FACING);
-        TileEntity inFront = world.getTileEntity(pos.offset(facing.getOpposite()));
-        if (inFront instanceof IPathProvider) {
-            IPathProvider provider = (IPathProvider) inFront;
-            ImmutableList<BlockPos> copiedPath = ImmutableList.copyOf(provider.getPath());
-            if (copiedPath.size() >= 2) {
-                path = copiedPath;
+        if (!isStorageAvailable() || world.isClient) return;
+        BlockPos start = pos.offset(facing().getOpposite());
+        if (world.isChunkLoaded(start) && world.getBlockEntity(start) instanceof IPathProvider provider) {
+            List<BlockPos> candidate = provider.getPath();
+            if (validPath(candidate) && candidate.stream().allMatch(p -> world.isInBuildLimit(p) && world.getWorldBorder().contains(p))
+                && buildcraft.builders.BuildersAreaHelper.canConsumePath(this,provider) && candidate.equals(provider.getPath())) {
+                path = candidate.stream().map(BlockPos::toImmutable).toList();
                 provider.removeFromWorld();
             }
         }
-        updateBasePoses();
+        rebuildPath();
+        loadSelected(true);
+        initialize=false; snapshotChanged=false;
+        markDirty();
+        sendNetworkUpdate(NET_RENDER_DATA);
     }
-
-    @Override
-    public void update() {
-        world.profiler.startSection("main");
-        world.profiler.startSection("power");
-        battery.tick(getWorld(), getPos());
-        world.profiler.endStartSection("builder");
-        SnapshotBuilder<?> builder = getBuilder();
-        if (builder != null) {
-            isDone = builder.tick();
-            if (isDone) {
-                if (currentBasePosIndex < basePoses.size() - 1) {
-                    currentBasePosIndex++;
-                    if (currentBasePosIndex == basePoses.size() && currentBasePosIndex > 1)
-                        AdvancementUtil.unlockAdvancement(getOwner().getId(), ADVANCEMENT);
-                    if (currentBasePosIndex >= basePoses.size()) {
-                        currentBasePosIndex = basePoses.size() - 1;
-                    }
-                    updateSnapshot(true);
-                }
-            }
+    private Direction facing() { return getCachedState().get(BlockBCBase_Neptune.PROP_FACING); }
+    private static boolean validPath(List<BlockPos> path) {
+        if (path==null || path.size() < 2 || path.size() > MAX_PATH_POINTS || path.stream().anyMatch(java.util.Objects::isNull)) return false;
+        long steps = 1;
+        for (int i = 1; i < path.size(); i++) {
+            BlockPos a = path.get(i - 1), b = path.get(i);
+            if (a.equals(b)) return false;
+            steps += Math.abs((long) a.getX() - b.getX()) + Math.abs((long) a.getY() - b.getY())
+                + Math.abs((long) a.getZ() - b.getZ());
+            if (steps > MAX_PATH_STEPS) return false;
         }
-        world.profiler.endStartSection("net_update");
-        sendNetworkUpdate(NET_RENDER_DATA); // FIXME
-        world.profiler.endSection();
-        world.profiler.endSection();
-    }
-
-    // Networking
-
-    @Override
-    public void writePayload(int id, PacketBufferBC buffer, Side side) {
-        super.writePayload(id, buffer, side);
-        if (side == Side.SERVER) {
-            if (id == NET_RENDER_DATA) {
-                buffer.writeInt(path == null ? 0 : path.size());
-                if (path != null) {
-                    path.forEach((p) -> MessageUtil.writeBlockPos(buffer, p));
-                }
-                buffer.writeBoolean(snapshotType != null);
-                if (snapshotType != null) {
-                    buffer.writeEnumValue(snapshotType);
-                    // noinspection ConstantConditions
-                    getBuilder().writeToByteBuf(buffer);
-                }
-                currentBox.writeData(buffer);
-                writePayload(NET_CAN_EXCAVATE, buffer, side);
-                writePayload(NET_SNAPSHOT_TYPE, buffer, side);
-            }
-            if (id == NET_GUI_DATA || id == NET_GUI_TICK) {
-                tankManager.writeData(buffer);
-            }
-            if (id == NET_CAN_EXCAVATE) {
-                buffer.writeBoolean(canExcavate);
-            }
-            if (id == NET_SNAPSHOT_TYPE) {
-                buffer.writeEnumValue(EnumOptionalSnapshotType.fromNullable(snapshotType));
-            }
-        }
-    }
-
-    @Override
-    public void readPayload(int id, PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
-        super.readPayload(id, buffer, side, ctx);
-        if (side == Side.CLIENT) {
-            if (id == NET_RENDER_DATA) {
-                path = new ArrayList<>();
-                int pathSize = buffer.readInt();
-                if (pathSize != 0) {
-                    for (int i = 0; i < pathSize; i++) {
-                        path.add(MessageUtil.readBlockPos(buffer));
-                    }
-                } else {
-                    path = null;
-                }
-                updateBasePoses();
-                if (buffer.readBoolean()) {
-                    snapshotType = buffer.readEnumValue(EnumSnapshotType.class);
-                    getBuilder().readFromByteBuf(buffer);
-                } else {
-                    snapshotType = null;
-                }
-                currentBox.readData(buffer);
-                readPayload(NET_CAN_EXCAVATE, buffer, side, ctx);
-                readPayload(NET_SNAPSHOT_TYPE, buffer, side, ctx);
-            }
-            if (id == NET_GUI_DATA || id == NET_GUI_TICK) {
-                tankManager.readData(buffer);
-            }
-            if (id == NET_CAN_EXCAVATE) {
-                canExcavate = buffer.readBoolean();
-            }
-            if (id == NET_SNAPSHOT_TYPE) {
-                EnumSnapshotType old = snapshotType;
-                snapshotType = buffer.readEnumValue(EnumOptionalSnapshotType.class).type;
-                if (old != snapshotType) {
-                    redrawBlock();
-                }
-            }
-        }
-        if (side == Side.SERVER) {
-            if (id == NET_CAN_EXCAVATE) {
-                canExcavate = buffer.readBoolean();
-                sendNetworkUpdate(NET_CAN_EXCAVATE);
-            }
-        }
-    }
-
-    public void sendCanExcavate(boolean newValue) {
-        MessageManager.sendToServer(createMessage(NET_CAN_EXCAVATE, buffer -> buffer.writeBoolean(newValue)));
-    }
-
-    // Read-write
-
-    @Override
-    public NBTTagCompound writeToNBT(NBTTagCompound nbt) {
-        super.writeToNBT(nbt);
-        if (path != null) {
-            nbt.setTag("path", NBTUtilBC.writeCompoundList(path.stream().map(NBTUtil::createPosTag)));
-        }
-        nbt.setTag("basePoses", NBTUtilBC.writeCompoundList(basePoses.stream().map(NBTUtil::createPosTag)));
-        nbt.setBoolean("canExcavate", canExcavate);
-        nbt.setTag("rotation", NBTUtilBC.writeEnum(rotation));
-        Optional.ofNullable(getBuilder()).ifPresent(builder -> nbt.setTag("builder", builder.serializeNBT()));
-        return nbt;
-    }
-
-    @Override
-    public void readFromNBT(NBTTagCompound nbt) {
-        super.readFromNBT(nbt);
-        if (nbt.hasKey("path")) {
-            path =
-                NBTUtilBC.readCompoundList(nbt.getTag("path")).map(NBTUtil::getPosFromTag).collect(Collectors.toList());
-        }
-        basePoses = NBTUtilBC.readCompoundList(nbt.getTag("basePoses")).map(NBTUtil::getPosFromTag)
-            .collect(Collectors.toList());
-        canExcavate = nbt.getBoolean("canExcavate");
-        rotation = NBTUtilBC.readEnum(nbt.getTag("rotation"), Rotation.class);
-        if (nbt.hasKey("builder")) {
-            updateSnapshot(false);
-            Optional.ofNullable(getBuilder())
-                .ifPresent(builder -> builder.deserializeNBT(nbt.getCompoundTag("builder")));
-        }
-    }
-
-    // Rendering
-
-    @SideOnly(Side.CLIENT)
-    public Box getBox() {
-        return currentBox;
-    }
-
-    @Override
-    @SideOnly(Side.CLIENT)
-    public boolean hasFastRenderer() {
         return true;
     }
-
-    @Nonnull
-    @Override
-    @SideOnly(Side.CLIENT)
-    public AxisAlignedBB getRenderBoundingBox() {
-        return BoundingBoxUtil.makeFrom(getPos(), getBox(), path);
-    }
-
-    @Override
-    @SideOnly(Side.CLIENT)
-    public double getMaxRenderDistanceSquared() {
-        return Double.MAX_VALUE;
-    }
-
-    @Override
-    public void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
-        left.add("battery = " + battery.getDebugString());
-        left.add("basePoses = " + (basePoses == null ? "null" : basePoses.size()));
-        left.add("currentBasePosIndex = " + currentBasePosIndex);
-        left.add("isDone = " + isDone);
-    }
-
-    @Override
-    public World getWorldBC() {
-        return world;
-    }
-
-    @Override
-    public MjBattery getBattery() {
-        return battery;
-    }
-
-    @Override
-    public BlockPos getBuilderPos() {
-        return pos;
-    }
-
-    @Override
-    public boolean canExcavate() {
-        return canExcavate;
-    }
-
-    @Override
-    public SnapshotBuilder<?> getBuilder() {
-        if (snapshotType == EnumSnapshotType.TEMPLATE) {
-            return templateBuilder;
+    private void rebuildPath() {
+        if (invalidSavedPath) { path=List.of();basePositions=List.of();pathIndex=0;return; }
+        if (!validPath(path)) path = List.of();
+        List<BlockPos> positions = new ArrayList<>();
+        if (path.isEmpty()) positions.add(pos.offset(facing().getOpposite()));
+        else {
+            positions.add(path.get(0));
+            for (int i = 1; i < path.size(); i++) positions.addAll(PositionUtil.getAllOnPath(path.get(i - 1), path.get(i)));
         }
-        if (snapshotType == EnumSnapshotType.BLUEPRINT) {
-            return blueprintBuilder;
+        basePositions = List.copyOf(positions);
+        pathIndex = Math.max(0, Math.min(pathIndex, basePositions.size() - 1));
+    }
+    private void loadSelected(boolean resetProgress) {
+        if (resetProgress) { pathIndex = 0; finished = false; savedWork = null; }
+        ItemStack stack = invSnapshot.getStackInSlot(0);
+        Snapshot.Header header = stack.getItem() instanceof ItemSnapshot item ? item.getHeader(stack) : null;
+        snapshot = header == null ? null : GlobalSavedDataSnapshots.get(world).getSnapshot(header.key);
+        if (snapshot!=null && snapshot.getType()!=ItemSnapshot.EnumItemSnapshotType.getFromStack(stack).snapshotType) snapshot=null;
+        updatePlan();
+    }
+    private void updatePlan() {
+        publishWork(List.of());
+        templateBuilder.cancelAllTasks();
+        blueprintBuilder.cancelAllTasks();
+        templateInfo = null;
+        blueprintInfo = null;
+        snapshotType = snapshot == null ? null : snapshot.getType();
+        currentBox.reset();
+        if (snapshot != null && !basePositions.isEmpty()) {
+            BlockRotation rotation = Arrays.stream(BlockRotation.values()).filter(r -> r.rotate(snapshot.facing) == facing())
+                .findFirst().orElse(BlockRotation.NONE);
+            BlockPos base = basePositions.get(pathIndex);
+            if (snapshot instanceof Template template) templateInfo = template.new BuildingInfo(base, rotation);
+            if (snapshot instanceof Blueprint blueprint) blueprintInfo = blueprint.new BuildingInfo(base, rotation);
+            var info = templateInfo != null ? templateInfo : blueprintInfo;
+            currentBox.setMin(info.box.min());
+            currentBox.setMax(info.box.max());
         }
-        return null;
-    }
-
-    private Snapshot.BuildingInfo getBuildingInfo() {
-        if (snapshotType == EnumSnapshotType.TEMPLATE) {
-            return templateBuildingInfo;
+        templateBuilder.updateSnapshot();
+        blueprintBuilder.updateSnapshot();
+        BlockState state = getCachedState();
+        if (world != null && !world.isClient && state.contains(BlockBuilder.SNAPSHOT_TYPE)) {
+            var type = EnumOptionalSnapshotType.fromNullable(snapshotType);
+            if (state.get(BlockBuilder.SNAPSHOT_TYPE) != type)
+                world.setBlockState(pos, state.with(BlockBuilder.SNAPSHOT_TYPE, type), Block.NOTIFY_LISTENERS);
         }
-        if (snapshotType == EnumSnapshotType.BLUEPRINT) {
-            return blueprintBuildingInfo;
+    }
+    @Override protected void onSlotChange(Object handler, int slot, ItemStack before, ItemStack after) {
+        super.onSlotChange(handler, slot, before, after);
+        if (world == null || world.isClient || initialize) return;
+        if (handler == invSnapshot) {
+            // Return queued credit immediately, including if the world saves before the next tick.
+            templateBuilder.cancelAllTasks();
+            blueprintBuilder.cancelAllTasks();
+            snapshotChanged = true;
+            finished = false;
+            pathIndex = 0;
         }
-        return null;
+        if (handler == invResources && getBuilder() != null) getBuilder().resourcesChanged();
     }
-
-    @Override
-    public Template.BuildingInfo getTemplateBuildingInfo() {
-        return templateBuildingInfo;
+    @Override public void tick() {
+        if (!isStorageAvailable() || world.isClient || net.fabricmc.fabric.api.transfer.v1.transaction.Transaction.getCurrentUnsafe()!=null) return;
+        initializePlan();
+        // Paid work refunds remain owned energy even when temporarily above input capacity.
+        if (snapshotChanged) {
+            snapshotChanged = false;
+            loadSelected(true);
+            sendNetworkUpdate(NET_RENDER_DATA);
+            markDirty();
+        }
+        var builder = getBuilder();
+        if (builder == null || finished) { publishWork(List.of()); return; }
+        boolean done=builder.tick();
+        publishWork(builder.visibleWork().stream().map(work -> new SnapshotBuilder.RenderWork(work.pos(),work.breaking(),
+            (float)((double)work.power()/work.target()),work.item())).toList());
+        if (done) {
+            if (pathIndex + 1 < basePositions.size()) { pathIndex++; updatePlan(); }
+            else {
+                finished = true;
+                if (basePositions.size()>1 && world instanceof net.minecraft.server.world.ServerWorld server) buildcraft.lib.misc.AdvancementUtil.unlockAdvancement(server,getOwner().getId(),
+                    new net.minecraft.util.Identifier("buildcraftbuilders:paving_the_way"));
+            }
+            markDirty();
+            sendNetworkUpdate(NET_RENDER_DATA);
+        }
     }
-
-    @Override
-    public Blueprint.BuildingInfo getBlueprintBuildingInfo() {
-        return blueprintBuildingInfo;
+    private void publishWork(List<SnapshotBuilder.RenderWork> work) {
+        if (work.isEmpty() && renderWork.isEmpty()) return;
+        renderWork=work;
+        if (world!=null && !world.isClient) sendNetworkUpdate(NET_WORK);
     }
-
-    @Override
-    public IItemTransactor getInvResources() {
-        return invResources;
+    @Override public void writeNbt(NbtCompound nbt) {
+        super.writeNbt(nbt);
+        nbt.put("battery", battery.writeToNbt());
+        nbt.putBoolean("canExcavate", canExcavate);
+        nbt.putBoolean("finished", finished);
+        nbt.putInt("pathIndex", pathIndex);
+        nbt.putBoolean("invalidSavedPath", invalidSavedPath);
+        nbt.putLongArray("pathPositions", path.stream().mapToLong(BlockPos::asLong).toArray());
+        if (savedWork != null) nbt.put("builder", savedWork.copy());
+        else if (getBuilder() != null) nbt.put("builder", getBuilder().serializeNBT());
     }
-
-    @Override
-    public TankManager getTankManager() {
-        return tankManager;
+    @Override public void readFromNBT(NbtCompound nbt) {
+        initialize = true;
+        renderWork=List.of(); currentBox.reset();
+        snapshot = null; snapshotType = null; templateInfo = null; blueprintInfo = null;
+        templateBuilder.deserializeNBT(new NbtCompound());
+        blueprintBuilder.deserializeNBT(new NbtCompound());
+        battery.readFromNbt(nbt.getCompound("battery"));
+        canExcavate = !nbt.contains("canExcavate") || nbt.getBoolean("canExcavate");
+        finished = nbt.getBoolean("finished");
+        pathIndex = Math.max(0, nbt.getInt("pathIndex"));
+        long[] positions = nbt.getLongArray("pathPositions");
+        path = positions.length <= MAX_PATH_POINTS ? Arrays.stream(positions).mapToObj(BlockPos::fromLong).toList() : List.of();
+        invalidSavedPath=nbt.getBoolean("invalidSavedPath") || positions.length>0 && !validPath(path);
+        savedWork = nbt.contains("builder") ? nbt.getCompound("builder").copy() : null;
+    }
+    @Override public void writePayload(int id, PacketBufferBC buffer, NetSide side) {
+        super.writePayload(id,buffer,side);
+        if (side!=NetSide.SERVER) return;
+        if (id==NET_WORK) {
+            buffer.writeVarInt(renderWork.size());
+            for (var work:renderWork) { buffer.writeBlockPos(work.pos()); buffer.writeBoolean(work.breaking()); buffer.writeFloat(work.progress()); buffer.writeItemStack(work.item()); }
+        }
+        if (id==NET_RENDER_DATA || id==NET_GUI_TICK) {
+            currentBox.writeData(buffer);
+            buffer.writeEnumConstant(EnumOptionalSnapshotType.fromNullable(snapshotType));
+            buffer.writeBoolean(canExcavate); buffer.writeBoolean(finished);
+            buffer.writeVarInt(getCountToBreak()); buffer.writeVarInt(getCountToPlace()); buffer.writeVarInt(getPendingEntities());
+            buffer.writeVarInt(pathIndex); buffer.writeVarInt(basePositions.size());
+            buffer.writeVarInt(path.size()); for (var point:path) buffer.writeBlockPos(point);
+            tankManager.writeToBuffer(buffer);
+            var materials=getRemainingMaterials(); buffer.writeVarInt(materials.size());
+            for (var material:materials) { buffer.writeItemStack(material.stack()); buffer.writeVarLong(material.count()); }
+        }
+    }
+    @Override public void readPayload(int id,PacketBufferBC buffer,NetSide side,Object context)throws IOException {
+        if (id==NET_GUI_DATA) {
+            boolean previous=readingGuiData; readingGuiData=true;
+            try {super.readPayload(id,buffer,side,context);} finally {readingGuiData=previous;}
+            if (side==NetSide.CLIENT && buffer.isReadable()) throw new IOException("Trailing builder GUI data");
+            return;
+        }
+        super.readPayload(id,buffer,side,context);
+        if (side==NetSide.CLIENT && id==NET_WORK) {
+            int count=buffer.readVarInt(); if (count<0 || count>16) throw new IOException("Invalid builder work count");
+            List<SnapshotBuilder.RenderWork> work=new ArrayList<>();
+            for (int i=0;i<count;i++) {
+                var target=buffer.readBlockPos(); boolean breaking=buffer.readBoolean(); float progress=buffer.readFloat(); var item=buffer.readItemStack();
+                if (!currentBox.isInitialized() || !currentBox.contains(target) || !Float.isFinite(progress) || progress<0 || progress>1
+                    || !item.isEmpty() && item.getCount()!=1) throw new IOException("Invalid builder work");
+                work.add(new SnapshotBuilder.RenderWork(target,breaking,progress,item));
+            }
+            if (buffer.isReadable() || !work.isEmpty() && getBuilder()==null) throw new IOException("Invalid builder work payload");
+            templateBuilder.receiveRenderWork(List.of()); blueprintBuilder.receiveRenderWork(List.of());
+            if (getBuilder()!=null) getBuilder().receiveRenderWork(work);
+        } else if (side==NetSide.CLIENT && (id==NET_RENDER_DATA || id==NET_GUI_TICK)) {
+            var area=new Box(); area.readData(buffer);
+            if (area.isInitialized()) try {Snapshot.getDataSize(area.size());} catch (IllegalArgumentException invalid) {throw new IOException("Invalid builder box",invalid);}
+            var type=buffer.readEnumConstant(EnumOptionalSnapshotType.class).type;
+            boolean excavate=buffer.readBoolean(), done=buffer.readBoolean();
+            int breaking=buffer.readVarInt(), placing=buffer.readVarInt(), entities=buffer.readVarInt();
+            int index=buffer.readVarInt(), steps=buffer.readVarInt(), points=buffer.readVarInt();
+            if (breaking<0 || breaking>BuildingExecutor.MAX_VOLUME || placing<0 || placing>BuildingExecutor.MAX_VOLUME
+                || entities<0 || entities>BuildingExecutor.MAX_VOLUME || steps<0 || steps>MAX_PATH_STEPS
+                || index<0 || index>=Math.max(1,steps) || points<0 || points>MAX_PATH_POINTS) throw new IOException("Invalid builder counts");
+            List<BlockPos> newPath=new ArrayList<>(); for (int i=0;i<points;i++) newPath.add(buffer.readBlockPos());
+            if (!newPath.isEmpty() && !validPath(newPath)) throw new IOException("Invalid builder path");
+            // Validate the full tank section before requesting client cache objects or replacing any UI state.
+            int[] fluidIds=new int[4];long[] fluidAmounts=new long[4];
+            for (int i=0;i<4;i++) {
+                boolean present=buffer.readBoolean();
+                int fluidId=present?buffer.readInt():-1;
+                if (present && fluidId<0) throw new IOException("Invalid builder fluid cache id");
+                long amount=buffer.readVarLong();
+                if (amount<0 || amount>8*net.fabricmc.fabric.api.transfer.v1.fluid.FluidConstants.BUCKET || !present && amount!=0)
+                    throw new IOException("Invalid builder fluid amount");
+                fluidIds[i]=fluidId;fluidAmounts[i]=amount;
+            }
+            int count=buffer.readVarInt(); if (count<0 || count>24) throw new IOException("Too many builder material entries");
+            List<BlueprintBuilder.Material> materials=new ArrayList<>();
+            for (int i=0;i<count;i++) {
+                var stack=buffer.readItemStack(); long amount=buffer.readVarLong();
+                if (stack.isEmpty() || stack.getCount()!=1 || amount<=0) throw new IOException("Invalid builder material entry");
+                materials.add(new BlueprintBuilder.Material(stack,amount));
+            }
+            if (!readingGuiData && buffer.isReadable()) throw new IOException("Trailing builder status");
+            if (world!=null && world.isClient) {
+                // Boolean flags share earlier bytes in PacketBufferBC, so a raw byte slice cannot preserve their state.
+                var tanks=PacketBufferBC.write(out->{for(int i=0;i<4;i++){
+                    out.writeBoolean(fluidIds[i]>=0);if(fluidIds[i]>=0)out.writeInt(fluidIds[i]);out.writeVarLong(fluidAmounts[i]);
+                }});
+                try {tankManager.readFromBuffer(tanks);} finally {tanks.release();}
+            }
+            currentBox.reset(); if (area.isInitialized()) {currentBox.setMin(area.min());currentBox.setMax(area.max());}
+            snapshotType=type;canExcavate=excavate;finished=done;clientToBreak=breaking;clientToPlace=placing;clientEntities=entities;
+            pathIndex=index;clientPathCount=steps;path=List.copyOf(newPath);clientMaterials=List.copyOf(materials);
+        } else if (side==NetSide.SERVER && id==NET_CAN_EXCAVATE) {
+            boolean value=buffer.readBoolean();if (buffer.isReadable())throw new IOException("Unexpected builder setting payload");
+            if (!isStorageAvailable()) return;
+            if (value!=canExcavate) {
+                canExcavate=value; finished=false;
+                if (getBuilder()!=null) getBuilder().updateSnapshot();
+                publishWork(List.of()); markDirty();sendNetworkUpdate(NET_RENDER_DATA);
+            }
+        }
+    }
+    public int getPathIndex() { return pathIndex; }
+    public int getPathCount() { return world!=null && world.isClient?clientPathCount:basePositions.size(); }
+    public void sendCanExcavate(boolean value) {
+        if (world != null && world.isClient) MessageManager.sendToServer(createMessage(NET_CAN_EXCAVATE, b -> b.writeBoolean(value)));
+    }
+    @Override public World getWorldBC() { return world; }
+    @Override public BlockPos getBuilderPos() { return pos; }
+    @Override public MjBattery getBattery() { return battery; }
+    @Override public boolean canExcavate() { return canExcavate; }
+    @Override public SnapshotBuilder<?> getBuilder() {
+        return snapshotType == EnumSnapshotType.TEMPLATE ? templateBuilder : snapshotType == EnumSnapshotType.BLUEPRINT ? blueprintBuilder : null;
+    }
+    @Override public Template.BuildingInfo getTemplateBuildingInfo() { return templateInfo; }
+    @Override public Blueprint.BuildingInfo getBlueprintBuildingInfo() { return blueprintInfo; }
+    @Override public boolean isBlueprintWorkValid(){return !snapshotChanged && isStorageAvailable();}
+    @Override public IItemTransactor getInvResources() { return resources; }
+    @Override public Storage<ItemVariant> getResourceStorage() { return resourceStorage; }
+    @Override public TankManager getTankManager() { return tankManager; }
+    public Box getBox() { return currentBox; }
+    public boolean isFinished() { return finished; }
+    public List<BlueprintBuilder.Material> getRemainingMaterials() {
+        return world != null && world.isClient ? clientMaterials : blueprintBuilder.getRemainingMaterials(24);
+    }
+    public int getCountToBreak() { return world != null && world.isClient ? clientToBreak : getBuilder() == null ? 0 : getBuilder().leftToBreak; }
+    public int getCountToPlace() { return world != null && world.isClient ? clientToPlace : getBuilder() == null ? 0 : getBuilder().leftToPlace; }
+    public int getPendingEntities() { return world != null && world.isClient ? clientEntities : blueprintBuilder.pendingEntities(); }
+    @Override public void getDebugInfo(List<String> left, List<String> right, Direction side) {
+        left.add("Remake by FelixMantra");
+        left.add("Plan: " + snapshotType + "; path index: " + pathIndex + "; finished: " + finished);
+        left.add("Break: " + getCountToBreak() + "; place: " + getCountToPlace() + "; entities pending: " + getPendingEntities());
+        left.add("MJ: " + battery.getStored() + "/" + battery.getCapacity());
     }
 }

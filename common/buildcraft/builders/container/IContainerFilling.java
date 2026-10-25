@@ -9,10 +9,10 @@ package buildcraft.builders.container;
 import java.io.IOException;
 import java.util.stream.IntStream;
 
-import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.player.PlayerEntity;
 
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
-import net.minecraftforge.fml.relauncher.Side;
+
+import net.fabricmc.api.EnvType;
 
 import buildcraft.api.filler.IFillerPattern;
 
@@ -23,9 +23,10 @@ import buildcraft.lib.net.PacketBufferBC;
 import buildcraft.lib.statement.FullStatement;
 
 import buildcraft.builders.filler.FillerType;
+import buildcraft.lib.tile.TileBC_Neptune.NetSide;
 
 public interface IContainerFilling {
-    EntityPlayer getPlayer();
+    PlayerEntity getPlayer();
 
     void sendMessage(int id, IPayloadWriter writer);
 
@@ -44,14 +45,16 @@ public interface IContainerFilling {
     void valuesChanged();
 
     default void init() {
-        if (!getPlayer().world.isRemote) {
-            MessageUtil.doDelayedServer(this::sendData);
+        if (!getPlayer().getWorld().isClient) {
+            MessageUtil.doDelayedServer(getPlayer().getServer(), () -> {
+                if (getPlayer().currentScreenHandler == this) sendData();
+            });
         }
     }
 
     default void sendData() {
         sendMessage(ContainerBC_Neptune.NET_DATA, buffer -> {
-            (getPlayer().world.isRemote
+            (getPlayer().getWorld().isClient
                 ? getPatternStatementClient()
                 : getPatternStatement()).writeToBuffer(buffer);
             buffer.writeBoolean(isInverted());
@@ -67,33 +70,28 @@ public interface IContainerFilling {
         sendData();
     }
 
-    default void readMessage(int id, PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
-        if (side == Side.SERVER) {
-            if (id == ContainerBC_Neptune.NET_DATA) {
-                if (isLocked()) {
-                    new FullStatement<>(
-                        FillerType.INSTANCE,
-                        4,
-                        (a, b) -> {
-                        }
-                    ).readFromBuffer(buffer);
-                } else {
-                    getPatternStatement().readFromBuffer(buffer);
-                }
-                setInverted(buffer.readBoolean());
-                valuesChanged();
-                sendData();
-            }
-        } else if (side == Side.CLIENT) {
-            if (id == ContainerBC_Neptune.NET_DATA) {
-                getPatternStatement().readFromBuffer(buffer);
-                setInverted(buffer.readBoolean());
-                getPatternStatementClient().set(getPatternStatement().get());
-                IntStream.range(0, 4).forEach(i ->
-                    getPatternStatementClient().getParamRef(i).set(getPatternStatement().getParamRef(i).get())
-                );
-                valuesChanged();
-            }
+    default void readMessage(int id, PacketBufferBC buffer, boolean isClient, Object ctx) throws IOException {
+        if (id != ContainerBC_Neptune.NET_DATA) return;
+        FullStatement<IFillerPattern> incoming = new FullStatement<>(FillerType.INSTANCE, 4, null);
+        incoming.readFromBuffer(buffer);
+        boolean inverted = buffer.readBoolean();
+        if (buffer.isReadable()) throw new IOException("Trailing filler settings data");
+        if (!isClient && isLocked()) {
+            sendData();
+            return;
         }
+        // Decode the entire message before changing machine settings; normalize stale or invalid parameters.
+        FullStatement<IFillerPattern> target = getPatternStatement();
+        target.set(incoming.get());
+        for (int i = 0; i < 4; i++) {
+            var parameter = incoming.get(i);
+            if (target.canSet(i, parameter)) target.set(i, parameter);
+        }
+        setInverted(inverted);
+        if (isClient) {
+            getPatternStatementClient().set(target.get(), target.getParameters());
+        }
+        valuesChanged();
+        if (!isClient) sendData();
     }
 }

@@ -1,457 +1,209 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.builders.snapshot;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.function.Predicate;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
-
-import javax.annotation.Nonnull;
-
-import org.apache.commons.lang3.tuple.Pair;
-
-import net.minecraft.block.Block;
-import net.minecraft.block.BlockFalling;
-import net.minecraft.block.properties.IProperty;
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.init.Blocks;
+import net.minecraft.block.*;
+import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTBase;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.nbt.NBTUtil;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.ResourceLocation;
-import net.minecraft.util.Rotation;
+import net.minecraft.item.Items;
+import net.minecraft.nbt.*;
+import net.minecraft.registry.Registries;
+import net.minecraft.state.property.Property;
+import net.minecraft.state.property.Properties;
+import net.minecraft.util.BlockRotation;
+import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
 import net.minecraft.world.World;
-
-import net.minecraftforge.fluids.FluidStack;
-
 import buildcraft.api.core.InvalidInputDataException;
 import buildcraft.api.schematics.ISchematicBlock;
 import buildcraft.api.schematics.SchematicBlockContext;
-
-import buildcraft.lib.misc.BlockUtil;
+import buildcraft.lib.compat.FluidStackBC;
 import buildcraft.lib.misc.NBTUtilBC;
 
 public class SchematicBlockDefault implements ISchematicBlock {
-    @SuppressWarnings("WeakerAccess")
-    protected final Set<BlockPos> requiredBlockOffsets = new HashSet<>();
-    @SuppressWarnings("WeakerAccess")
-    protected IBlockState blockState;
-    @SuppressWarnings("WeakerAccess")
-    protected final List<IProperty<?>> ignoredProperties = new ArrayList<>();
-    @SuppressWarnings("WeakerAccess")
-    protected NBTTagCompound tileNbt;
-    @SuppressWarnings("WeakerAccess")
-    protected Rotation tileRotation = Rotation.NONE;
-    @SuppressWarnings("WeakerAccess")
+    protected final Set<BlockPos> requiredBlockOffsets = new LinkedHashSet<>();
+    protected BlockState blockState;
+    protected final List<Property<?>> ignoredProperties = new ArrayList<>();
+    protected NbtCompound tileNbt;
+    protected BlockRotation tileRotation = BlockRotation.NONE;
     protected Block placeBlock;
-    @SuppressWarnings("WeakerAccess")
-    protected final Set<BlockPos> updateBlockOffsets = new HashSet<>();
-    @SuppressWarnings("WeakerAccess")
+    protected final Set<BlockPos> updateBlockOffsets = new LinkedHashSet<>();
     protected final Set<Block> canBeReplacedWithBlocks = new HashSet<>();
 
-    @SuppressWarnings("unused")
+    private static NbtCompound tileData(SchematicBlockContext context) {
+        BlockEntity tile = context.world.getBlockEntity(context.pos);
+        return tile == null ? null : tile.createNbtWithId();
+    }
     public static boolean predicate(SchematicBlockContext context) {
-        if (context.blockState.getBlock().isAir(context.blockState, null, null)) {
-            return false;
-        }
-        ResourceLocation registryName = context.block.getRegistryName();
-        // noinspection ConstantConditions
-        return registryName != null &&
-            RulesLoader.READ_DOMAINS.contains(registryName.getResourceDomain()) &&
-            RulesLoader.getRules(
-                context.blockState,
-                context.block.hasTileEntity(context.blockState) && context.world.getTileEntity(context.pos) != null
-                    ? context.world.getTileEntity(context.pos).serializeNBT()
-                    : null
-            ).stream()
-                .noneMatch(rule -> rule.ignore);
+        return !context.blockState.isAir() && RulesLoader.READ_DOMAINS.contains(Registries.BLOCK.getId(context.block).getNamespace())
+            && RulesLoader.getRules(context.blockState, tileData(context)).stream().noneMatch(rule -> rule.ignore);
     }
-
-    @SuppressWarnings({"unused", "WeakerAccess"})
-    protected void setRequiredBlockOffsets(SchematicBlockContext context, Set<JsonRule> rules) {
-        requiredBlockOffsets.clear();
-        rules.stream()
-            .map(rule -> rule.requiredBlockOffsets)
-            .filter(Objects::nonNull)
-            .flatMap(Collection::stream)
-            .forEach(requiredBlockOffsets::add);
-        if (context.block instanceof BlockFalling) {
-            requiredBlockOffsets.add(new BlockPos(0, -1, 0));
-        }
-    }
-
-    @SuppressWarnings({"unused", "WeakerAccess"})
-    protected void setBlockState(SchematicBlockContext context, Set<JsonRule> rules) {
+    @Override public void init(SchematicBlockContext context) {
         blockState = context.blockState;
-    }
-
-    @SuppressWarnings({"unused", "WeakerAccess"})
-    protected void setIgnoredProperties(SchematicBlockContext context, Set<JsonRule> rules) {
-        ignoredProperties.clear();
-        rules.stream()
-            .map(rule -> rule.ignoredProperties)
-            .filter(Objects::nonNull)
-            .flatMap(List::stream)
-            .flatMap(propertyName ->
-                context.blockState.getProperties().keySet().stream()
-                    .filter(property -> property.getName().equals(propertyName))
-            )
-            .forEach(ignoredProperties::add);
-    }
-
-    @SuppressWarnings({"unused", "WeakerAccess"})
-    protected void setTileNbt(SchematicBlockContext context, Set<JsonRule> rules) {
-        tileNbt = null;
-        if (context.block.hasTileEntity(context.blockState)) {
-            TileEntity tileEntity = context.world.getTileEntity(context.pos);
-            if (tileEntity != null) {
-                tileNbt = tileEntity.serializeNBT();
+        tileNbt = tileData(context);
+        Set<JsonRule> rules = RulesLoader.getRules(blockState, tileNbt);
+        requiredBlockOffsets.clear(); ignoredProperties.clear(); updateBlockOffsets.clear(); canBeReplacedWithBlocks.clear();
+        tileRotation = BlockRotation.NONE;
+        placeBlock = context.block;
+        for (JsonRule rule : rules) {
+            if (rule.requiredBlockOffsets != null) requiredBlockOffsets.addAll(rule.requiredBlockOffsets);
+            if (rule.ignoredProperties != null) for (String name : rule.ignoredProperties) {
+                Property<?> property = blockState.getBlock().getStateManager().getProperty(name);
+                if (property != null && !ignoredProperties.contains(property)) ignoredProperties.add(property);
+            }
+            if (rule.updateBlockOffsets != null) updateBlockOffsets.addAll(rule.updateBlockOffsets);
+            if (rule.placeBlock != null) placeBlock = registeredBlock(rule.placeBlock);
+            if (rule.canBeReplacedWithBlocks != null) for (String name : rule.canBeReplacedWithBlocks) {
+                Identifier id = Identifier.tryParse(name);
+                // Old rules list lit/unlit block IDs that became state properties in 1.13.
+                if (id != null && Registries.BLOCK.containsId(id)) canBeReplacedWithBlocks.add(Registries.BLOCK.get(id));
             }
         }
-    }
-
-    @SuppressWarnings({"unused", "WeakerAccess"})
-    protected void setPlaceBlock(SchematicBlockContext context, Set<JsonRule> rules) {
-        placeBlock = rules.stream()
-            .map(rule -> rule.placeBlock)
-            .filter(Objects::nonNull)
-            .findFirst()
-            .map(Block::getBlockFromName)
-            .orElse(context.block);
-    }
-
-    @SuppressWarnings({"unused", "WeakerAccess"})
-    protected void setUpdateBlockOffsets(SchematicBlockContext context, Set<JsonRule> rules) {
-        updateBlockOffsets.clear();
-        if (rules.stream().map(rule -> rule.updateBlockOffsets).anyMatch(Objects::nonNull)) {
-            rules.stream()
-                .map(rule -> rule.updateBlockOffsets)
-                .filter(Objects::nonNull)
-                .flatMap(Collection::stream)
-                .forEach(updateBlockOffsets::add);
-        } else {
-            Stream.of(EnumFacing.VALUES)
-                .map(EnumFacing::getDirectionVec)
-                .map(BlockPos::new)
-                .forEach(updateBlockOffsets::add);
-            updateBlockOffsets.add(BlockPos.ORIGIN);
-        }
-    }
-
-    @SuppressWarnings({"unused", "WeakerAccess"})
-    protected void setCanBeReplacedWithBlocks(SchematicBlockContext context, Set<JsonRule> rules) {
-        canBeReplacedWithBlocks.clear();
-        rules.stream()
-            .map(rule -> rule.canBeReplacedWithBlocks)
-            .filter(Objects::nonNull)
-            .flatMap(Collection::stream)
-            .map(Block::getBlockFromName)
-            .forEach(canBeReplacedWithBlocks::add);
-        canBeReplacedWithBlocks.add(context.block);
+        if (context.block instanceof FallingBlock) requiredBlockOffsets.add(new BlockPos(0, -1, 0));
+        if (updateBlockOffsets.isEmpty()) for (Direction side : Direction.values()) updateBlockOffsets.add(BlockPos.ORIGIN.offset(side));
+        canBeReplacedWithBlocks.add(blockState.getBlock());
         canBeReplacedWithBlocks.add(placeBlock);
     }
-
-    @Override
-    public void init(SchematicBlockContext context) {
-        // noinspection ConstantConditions
-        Set<JsonRule> rules = RulesLoader.getRules(
-            context.blockState,
-            context.block.hasTileEntity(context.blockState) && context.world.getTileEntity(context.pos) != null
-                ? context.world.getTileEntity(context.pos).serializeNBT()
-                : null
-        );
-        setRequiredBlockOffsets /*   */(context, rules);
-        setBlockState /*             */(context, rules);
-        setIgnoredProperties /*      */(context, rules);
-        setTileNbt /*                */(context, rules);
-        setPlaceBlock /*             */(context, rules);
-        setUpdateBlockOffsets /*     */(context, rules);
-        setCanBeReplacedWithBlocks /**/(context, rules);
+    private static Block registeredBlock(String name) {
+        Identifier id = Identifier.tryParse(name);
+        if (id == null || !Registries.BLOCK.containsId(id)) throw new IllegalArgumentException("Unknown schematic block " + name);
+        return Registries.BLOCK.get(id);
     }
-
-    @Nonnull
-    @Override
-    public Set<BlockPos> getRequiredBlockOffsets() {
-        return requiredBlockOffsets;
-    }
-
-    @Nonnull
-    @Override
-    public List<ItemStack> computeRequiredItems() {
+    @Override public Set<BlockPos> getRequiredBlockOffsets() { return Set.copyOf(requiredBlockOffsets); }
+    @Override public boolean isAir() { return placeBlock == Blocks.AIR; }
+    private List<RequiredExtractor> extractors() {
         Set<JsonRule> rules = RulesLoader.getRules(blockState, tileNbt);
-        List<List<RequiredExtractor>> collect = rules.stream()
-            .map(rule -> rule.requiredExtractors)
-            .filter(Objects::nonNull)
-            .collect(Collectors.toList());
-        return (
-            collect.isEmpty()
-                ? Stream.of(new RequiredExtractorItemFromBlock())
-                : collect.stream().flatMap(Collection::stream)
-        )
-            .flatMap(requiredExtractor -> requiredExtractor.extractItemsFromBlock(blockState, tileNbt).stream())
-            .filter(((Predicate<ItemStack>) ItemStack::isEmpty).negate())
-            .collect(Collectors.toList());
+        if (rules.stream().noneMatch(rule -> rule.requiredExtractors != null)) return List.of(new RequiredExtractorItemFromBlock());
+        return rules.stream().filter(rule -> rule.requiredExtractors != null)
+            .flatMap(rule -> rule.requiredExtractors.stream()).toList();
     }
-
-    @Nonnull
-    @Override
-    public List<FluidStack> computeRequiredFluids() {
-        Set<JsonRule> rules = RulesLoader.getRules(blockState, tileNbt);
-        return rules.stream()
-            .map(rule -> rule.requiredExtractors)
-            .filter(Objects::nonNull)
-            .flatMap(Collection::stream)
-            .flatMap(requiredExtractor -> requiredExtractor.extractFluidsFromBlock(blockState, tileNbt).stream())
-            .filter(Objects::nonNull)
-            .collect(Collectors.toList());
-    }
-
-    @Override
-    public SchematicBlockDefault getRotated(Rotation rotation) {
-        SchematicBlockDefault schematicBlock = SchematicBlockManager.createCleanCopy(this);
-        requiredBlockOffsets.stream()
-            .map(blockPos -> blockPos.rotate(rotation))
-            .forEach(schematicBlock.requiredBlockOffsets::add);
-        schematicBlock.blockState = blockState.withRotation(rotation);
-        schematicBlock.ignoredProperties.addAll(ignoredProperties);
-        schematicBlock.tileNbt = tileNbt;
-        schematicBlock.tileRotation = tileRotation.add(rotation);
-        schematicBlock.placeBlock = placeBlock;
-        updateBlockOffsets.stream()
-            .map(blockPos -> blockPos.rotate(rotation))
-            .forEach(schematicBlock.updateBlockOffsets::add);
-        schematicBlock.canBeReplacedWithBlocks.addAll(canBeReplacedWithBlocks);
-        return schematicBlock;
-    }
-
-    @Override
-    public boolean canBuild(World world, BlockPos blockPos) {
-        return world.isAirBlock(blockPos);
-    }
-
-    @Override
-    @SuppressWarnings("Duplicates")
-    public boolean build(World world, BlockPos blockPos) {
-        if (placeBlock == Blocks.AIR) {
-            return true;
+    @Override public List<ItemStack> computeRequiredItems() {
+        List<RequiredExtractor> extractors = extractors();
+        List<ItemStack> items = new ArrayList<>();
+        extractors.forEach(extractor -> items.addAll(extractor.extractItemsFromBlock(blockState, tileNbt)));
+        // New vanilla inventories (barrels, blast furnaces, etc.) use the same Items format.
+        if (tileNbt != null && tileNbt.contains("Items", 9) && extractors.stream().noneMatch(RequiredExtractorItemsList.class::isInstance)) {
+            NbtList contents = tileNbt.getList("Items", 10);
+            for (int i = 0; i < contents.size(); i++) items.add(ItemStack.fromNbt(contents.getCompound(i)));
         }
-        world.profiler.startSection("prepare block");
-        IBlockState newBlockState = blockState;
-        if (placeBlock != blockState.getBlock()) {
-            newBlockState = placeBlock.getDefaultState();
-            for (IProperty<?> property : blockState.getPropertyKeys()) {
-                if (newBlockState.getPropertyKeys().contains(property)) {
-                    newBlockState = BlockUtil.copyProperty(
-                        property,
-                        newBlockState,
-                        blockState
-                    );
-                }
-            }
-        }
-        for (IProperty<?> property : ignoredProperties) {
-            newBlockState = BlockUtil.copyProperty(
-                property,
-                newBlockState,
-                placeBlock.getDefaultState()
-            );
-        }
-        world.profiler.endSection();
-        world.profiler.startSection("place block");
-        boolean b = world.setBlockState(blockPos, newBlockState, 11);
-        world.profiler.endSection();
-        if (b) {
-            world.profiler.startSection("notify");
-            updateBlockOffsets.stream()
-                .map(blockPos::add)
-                .forEach(updatePos -> world.notifyNeighborsOfStateChange(updatePos, placeBlock, false));
-            world.profiler.endSection();
-            if (tileNbt != null && blockState.getBlock().hasTileEntity(blockState)) {
-                world.profiler.startSection("prepare tile");
-                Set<JsonRule> rules = RulesLoader.getRules(blockState, tileNbt);
-                NBTTagCompound replaceNbt = rules.stream()
-                    .map(rule -> rule.replaceNbt)
-                    .filter(Objects::nonNull)
-                    .map(NBTBase.class::cast)
-                    .reduce(NBTUtilBC::merge)
-                    .map(NBTTagCompound.class::cast)
-                    .orElse(null);
-                NBTTagCompound newTileNbt = new NBTTagCompound();
-                tileNbt.getKeySet().stream()
-                    .map(key -> Pair.of(key, tileNbt.getTag(key)))
-                    .forEach(kv -> newTileNbt.setTag(kv.getKey(), kv.getValue()));
-                newTileNbt.setInteger("x", blockPos.getX());
-                newTileNbt.setInteger("y", blockPos.getY());
-                newTileNbt.setInteger("z", blockPos.getZ());
-                world.profiler.endSection();
-                world.profiler.startSection("place tile");
-                TileEntity tileEntity = TileEntity.create(
-                    world,
-                    replaceNbt != null
-                        ? (NBTTagCompound) NBTUtilBC.merge(newTileNbt, replaceNbt)
-                        : newTileNbt
-                );
-                if (tileEntity != null) {
-                    tileEntity.setWorld(world);
-                    world.setTileEntity(blockPos, tileEntity);
-                    if (tileRotation != Rotation.NONE) {
-                        tileEntity.rotate(tileRotation);
-                    }
-                }
-                world.profiler.endSection();
-            }
-            return true;
-        }
-        return false;
+        return items.stream().filter(stack -> stack != null && !stack.isEmpty()).map(ItemStack::copy).toList();
     }
-
-    @Override
-    @SuppressWarnings("Duplicates")
-    public boolean buildWithoutChecks(World world, BlockPos blockPos) {
-        if (world.setBlockState(blockPos, blockState, 0)) {
-            if (tileNbt != null && blockState.getBlock().hasTileEntity(blockState)) {
-                NBTTagCompound newTileNbt = new NBTTagCompound();
-                tileNbt.getKeySet().stream()
-                    .map(key -> Pair.of(key, tileNbt.getTag(key)))
-                    .forEach(kv -> newTileNbt.setTag(kv.getKey(), kv.getValue()));
-                newTileNbt.setInteger("x", blockPos.getX());
-                newTileNbt.setInteger("y", blockPos.getY());
-                newTileNbt.setInteger("z", blockPos.getZ());
-                TileEntity tileEntity = TileEntity.create(world, newTileNbt);
-                if (tileEntity != null) {
-                    tileEntity.setWorld(world);
-                    world.setTileEntity(blockPos, tileEntity);
-                    if (tileRotation != Rotation.NONE) {
-                        tileEntity.rotate(tileRotation);
-                    }
-                }
-                return true;
-            }
-        }
-        return false;
+    @Override public List<FluidStackBC> computeRequiredFluids() {
+        List<FluidStackBC> fluids = new ArrayList<>();
+        extractors().forEach(extractor -> fluids.addAll(extractor.extractFluidsFromBlock(blockState, tileNbt)));
+        if (blockState.contains(Properties.WATERLOGGED) && blockState.get(Properties.WATERLOGGED))
+            fluids.add(new FluidStackBC(net.minecraft.fluid.Fluids.WATER, 1000));
+        return fluids.stream().filter(Objects::nonNull).map(FluidStackBC::copy).toList();
     }
-
-    @Override
-    public boolean isBuilt(World world, BlockPos blockPos) {
-        return blockState != null &&
-            canBeReplacedWithBlocks.contains(world.getBlockState(blockPos).getBlock()) &&
-            BlockUtil.blockStatesWithoutBlockEqual(blockState, world.getBlockState(blockPos), ignoredProperties);
+    @Override public SchematicBlockDefault getRotated(BlockRotation rotation) {
+        SchematicBlockDefault copy = SchematicBlockManager.createCleanCopy(this);
+        requiredBlockOffsets.forEach(pos -> copy.requiredBlockOffsets.add(pos.rotate(rotation)));
+        updateBlockOffsets.forEach(pos -> copy.updateBlockOffsets.add(pos.rotate(rotation)));
+        copy.blockState = blockState.rotate(rotation);
+        copy.ignoredProperties.addAll(ignoredProperties);
+        copy.tileNbt = tileNbt == null ? null : tileNbt.copy();
+        copy.tileRotation = tileRotation.rotate(rotation);
+        copy.placeBlock = placeBlock;
+        copy.canBeReplacedWithBlocks.addAll(canBeReplacedWithBlocks);
+        return copy;
     }
-
-    @Override
-    public NBTTagCompound serializeNBT() {
-        NBTTagCompound nbt = new NBTTagCompound();
-        nbt.setTag(
-            "requiredBlockOffsets",
-            NBTUtilBC.writeCompoundList(
-                requiredBlockOffsets.stream()
-                    .map(NBTUtil::createPosTag)
-            )
-        );
-        nbt.setTag("blockState", NBTUtil.writeBlockState(new NBTTagCompound(), blockState));
-        nbt.setTag(
-            "ignoredProperties",
-            NBTUtilBC.writeStringList(
-                ignoredProperties.stream()
-                    .map(IProperty::getName)
-            )
-        );
-        if (tileNbt != null) {
-            nbt.setTag("tileNbt", tileNbt);
+    @Override public boolean canBuild(World world, BlockPos pos) {
+        return world.isInBuildLimit(pos) && world.getWorldBorder().contains(pos) && world.isChunkLoaded(pos) && world.isAir(pos);
+    }
+    @Override public boolean isReadyToBuild(World world, BlockPos pos) {
+        return placementState().canPlaceAt(world, pos);
+    }
+    public BlockState placementState() {
+        BlockState state = placeBlock.getDefaultState();
+        for (Property<?> property : blockState.getProperties()) if (state.contains(property) && !ignoredProperties.contains(property))
+            state = copyProperty(state, blockState, property);
+        return state;
+    }
+    private static <T extends Comparable<T>> BlockState copyProperty(BlockState target, BlockState source, Property<T> property) {
+        return target.with(property, source.get(property));
+    }
+    private NbtCompound placementData(BlockPos pos, boolean applyRules) {
+        if (tileNbt == null) return null;
+        NbtCompound data = tileNbt.copy();
+        if (applyRules) for (JsonRule rule : RulesLoader.getRules(blockState, tileNbt)) if (rule.replaceNbt != null)
+            data = (NbtCompound) NBTUtilBC.merge(data, rule.replaceNbt).copy();
+        data.putInt("x", pos.getX()); data.putInt("y", pos.getY()); data.putInt("z", pos.getZ());
+        // A blueprint copies contents as paid items; it must not generate unopened structure loot again.
+        data.remove("LootTable"); data.remove("LootTableSeed");
+        return data;
+    }
+    @Override public boolean build(World world, BlockPos pos) {
+        if (world.isClient || !canBuild(world, pos) || !isReadyToBuild(world, pos)) return false;
+        return place(world, pos, placementState(), true);
+    }
+    @Override public boolean buildWithoutChecks(World world, BlockPos pos) {
+        if (world.isClient || !world.isInBuildLimit(pos) || !world.isChunkLoaded(pos)) return false;
+        return place(world, pos, blockState, false);
+    }
+    private boolean place(World world, BlockPos pos, BlockState state, boolean rules) {
+        NbtCompound data = placementData(pos, rules);
+        BlockEntity restored = data == null || !state.hasBlockEntity() ? null : BlockEntity.createFromNbt(pos, state, data);
+        if (data != null && state.hasBlockEntity() && (restored == null || !restored.getType().supports(state))) return false;
+        if (!world.setBlockState(pos, state, Block.NOTIFY_ALL)) return false;
+        if (restored != null) {
+            world.addBlockEntity(restored);
+            restored.markDirty();
+            world.updateListeners(pos, state, state, Block.NOTIFY_LISTENERS);
         }
-        nbt.setTag("tileRotation", NBTUtilBC.writeEnum(tileRotation));
-        nbt.setString("placeBlock", Block.REGISTRY.getNameForObject(placeBlock).toString());
-        nbt.setTag(
-            "updateBlockOffsets",
-            NBTUtilBC.writeCompoundList(
-                updateBlockOffsets.stream()
-                    .map(NBTUtil::createPosTag)
-            )
-        );
-        nbt.setTag(
-            "canBeReplacedWithBlocks",
-            NBTUtilBC.writeStringList(
-                canBeReplacedWithBlocks.stream()
-                    .map(Block.REGISTRY::getNameForObject)
-                    .map(Object::toString)
-            )
-        );
+        for (BlockPos offset : updateBlockOffsets) {
+            BlockPos neighbour = pos.add(offset);
+            if (world.isChunkLoaded(neighbour)) world.updateNeighbors(neighbour, placeBlock);
+        }
+        return true;
+    }
+    @Override public boolean isBuilt(World world, BlockPos pos) {
+        BlockState current = world.getBlockState(pos);
+        if (!canBeReplacedWithBlocks.contains(current.getBlock())) return false;
+        for (Property<?> property : blockState.getProperties()) if (!ignoredProperties.contains(property)
+            && (!current.contains(property) || !current.get(property).equals(blockState.get(property)))) return false;
+        return true;
+    }
+    @Override public NbtCompound serializeNBT() {
+        NbtCompound nbt = new NbtCompound();
+        nbt.put("requiredBlockOffsets", NBTUtilBC.writeCompoundList(requiredBlockOffsets.stream().map(NbtHelper::fromBlockPos)));
+        nbt.put("blockState", NbtHelper.fromBlockState(blockState));
+        nbt.put("ignoredProperties", NBTUtilBC.writeStringList(ignoredProperties.stream().map(Property::getName)));
+        if (tileNbt != null) nbt.put("tileNbt", tileNbt.copy());
+        nbt.put("tileRotation", NBTUtilBC.writeEnum(tileRotation));
+        nbt.putString("placeBlock", Registries.BLOCK.getId(placeBlock).toString());
+        nbt.put("updateBlockOffsets", NBTUtilBC.writeCompoundList(updateBlockOffsets.stream().map(NbtHelper::fromBlockPos)));
+        nbt.put("canBeReplacedWithBlocks", NBTUtilBC.writeStringList(canBeReplacedWithBlocks.stream()
+            .map(Registries.BLOCK::getId).map(Object::toString).sorted()));
         return nbt;
     }
-
-    @Override
-    public void deserializeNBT(NBTTagCompound nbt) throws InvalidInputDataException {
-        NBTUtilBC.readCompoundList(nbt.getTag("requiredBlockOffsets"))
-            .map(NBTUtil::getPosFromTag)
-            .forEach(requiredBlockOffsets::add);
-        blockState = NBTUtil.readBlockState(nbt.getCompoundTag("blockState"));
-        NBTUtilBC.readStringList(nbt.getTag("ignoredProperties"))
-            .map(propertyName ->
-                blockState.getPropertyKeys().stream()
-                    .filter(property -> property.getName().equals(propertyName))
-                    .findFirst()
-                    .orElse(null)
-            )
-            .forEach(ignoredProperties::add);
-        if (nbt.hasKey("tileNbt")) {
-            tileNbt = nbt.getCompoundTag("tileNbt");
+    @Override public void deserializeNBT(NbtCompound nbt) throws InvalidInputDataException {
+        try {
+            NbtCompound stateTag = nbt.getCompound("blockState");
+            registeredBlock(stateTag.getString("Name"));
+            blockState = NbtHelper.toBlockState(Registries.BLOCK.getReadOnlyWrapper(), stateTag);
+            placeBlock = registeredBlock(nbt.getString("placeBlock"));
+            requiredBlockOffsets.clear(); ignoredProperties.clear(); updateBlockOffsets.clear(); canBeReplacedWithBlocks.clear();
+            NBTUtilBC.readCompoundList(nbt.get("requiredBlockOffsets")).map(NbtHelper::toBlockPos).forEach(requiredBlockOffsets::add);
+            NBTUtilBC.readStringList(nbt.get("ignoredProperties")).map(name -> blockState.getBlock().getStateManager().getProperty(name))
+                .filter(Objects::nonNull).forEach(ignoredProperties::add);
+            tileNbt = nbt.contains("tileNbt", 10) ? nbt.getCompound("tileNbt").copy() : null;
+            tileRotation = NBTUtilBC.readEnum(nbt.get("tileRotation"), BlockRotation.class);
+            if (tileRotation == null) tileRotation = BlockRotation.NONE;
+            NBTUtilBC.readCompoundList(nbt.get("updateBlockOffsets")).map(NbtHelper::toBlockPos).forEach(updateBlockOffsets::add);
+            NBTUtilBC.readStringList(nbt.get("canBeReplacedWithBlocks")).map(SchematicBlockDefault::registeredBlock).forEach(canBeReplacedWithBlocks::add);
+            canBeReplacedWithBlocks.add(blockState.getBlock()); canBeReplacedWithBlocks.add(placeBlock);
+        } catch (IllegalArgumentException failure) {
+            throw new InvalidInputDataException("Invalid block schematic", failure);
         }
-        tileRotation = NBTUtilBC.readEnum(nbt.getTag("tileRotation"), Rotation.class);
-        placeBlock = Block.REGISTRY.getObject(new ResourceLocation(nbt.getString("placeBlock")));
-        NBTUtilBC.readCompoundList(nbt.getTag("updateBlockOffsets"))
-            .map(NBTUtil::getPosFromTag)
-            .forEach(updateBlockOffsets::add);
-        NBTUtilBC.readStringList(nbt.getTag("canBeReplacedWithBlocks"))
-            .map(ResourceLocation::new)
-            .map(Block.REGISTRY::getObject)
-            .forEach(canBeReplacedWithBlocks::add);
     }
-
-    @Override
-    public boolean equals(Object o) {
-        if (this == o) {
-            return true;
-        }
-        if (o == null || getClass() != o.getClass()) {
-            return false;
-        }
-
-        SchematicBlockDefault that = (SchematicBlockDefault) o;
-
-        return requiredBlockOffsets.equals(that.requiredBlockOffsets) &&
-            blockState.equals(that.blockState) &&
-            ignoredProperties.equals(that.ignoredProperties) &&
-            (tileNbt != null ? tileNbt.equals(that.tileNbt) : that.tileNbt == null) &&
-            tileRotation == that.tileRotation &&
-            placeBlock.equals(that.placeBlock) &&
-            updateBlockOffsets.equals(that.updateBlockOffsets) &&
-            canBeReplacedWithBlocks.equals(that.canBeReplacedWithBlocks);
+    @Override public boolean equals(Object other) {
+        return other != null && getClass() == other.getClass() && serializeNBT().equals(((SchematicBlockDefault) other).serializeNBT());
     }
-
-    @Override
-    public int hashCode() {
-        int result = requiredBlockOffsets.hashCode();
-        result = 31 * result + blockState.hashCode();
-        result = 31 * result + ignoredProperties.hashCode();
-        result = 31 * result + (tileNbt != null ? tileNbt.hashCode() : 0);
-        result = 31 * result + tileRotation.hashCode();
-        result = 31 * result + placeBlock.hashCode();
-        result = 31 * result + updateBlockOffsets.hashCode();
-        result = 31 * result + canBeReplacedWithBlocks.hashCode();
-        return result;
-    }
+    @Override public int hashCode() { return serializeNBT().hashCode(); }
 }

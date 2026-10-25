@@ -1,16 +1,14 @@
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. MPL-2.0. */
 package buildcraft.factory.client.model;
 
 import java.util.ArrayList;
 import java.util.List;
-
-import com.google.common.collect.ImmutableList;
-
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.block.model.BakedQuad;
-import net.minecraft.client.renderer.texture.TextureAtlasSprite;
-import net.minecraft.util.EnumFacing;
-
+import net.minecraft.block.BlockState;
+import net.minecraft.client.render.model.BakedModel;
+import net.minecraft.client.render.model.BakedQuad;
+import net.minecraft.client.texture.Sprite;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.random.Random;
 import buildcraft.lib.block.BlockBCBase_Neptune;
 import buildcraft.lib.client.model.ModelItemSimple;
 import buildcraft.lib.client.model.MutableQuad;
@@ -20,97 +18,83 @@ import buildcraft.lib.expression.api.NodeType;
 import buildcraft.lib.expression.api.NodeTypes;
 import buildcraft.lib.expression.node.value.NodeVariableBoolean;
 import buildcraft.lib.expression.node.value.NodeVariableObject;
-
+import buildcraft.lib.misc.ExpressionCompat;
 import buildcraft.factory.BCFactoryModels;
 import buildcraft.factory.block.BlockHeatExchange;
 import buildcraft.factory.block.BlockHeatExchange.EnumExchangePart;
 
-public class ModelHeatExchange extends ModelItemSimple {
-
+/** Native baked model. Geometry is populated only after the variable model and atlas reload. */
+public final class ModelHeatExchange extends ModelItemSimple {
     public static final NodeType<EnumExchangePart> TYPE_EXCHANGE_PART;
-
     public static final FunctionContext FUNCTION_CONTEXT;
-
-    public static final NodeVariableBoolean VAR_CONNECTED_LEFT;
-    public static final NodeVariableBoolean VAR_CONNECTED_RIGHT;
-    public static final NodeVariableBoolean VAR_CONNECTED_UP;
-    public static final NodeVariableBoolean VAR_CONNECTED_DOWN;
+    public static final NodeVariableBoolean VAR_CONNECTED_LEFT, VAR_CONNECTED_RIGHT, VAR_CONNECTED_UP, VAR_CONNECTED_DOWN;
     public static final NodeVariableObject<EnumExchangePart> VAR_PART;
-    public static final NodeVariableObject<EnumFacing> VAR_DIRECTION;
-
+    public static final NodeVariableObject<Direction> VAR_DIRECTION;
     static {
         TYPE_EXCHANGE_PART = new NodeType<>("HeatExchangePart", EnumExchangePart.MIDDLE);
         NodeTypes.addType(TYPE_EXCHANGE_PART);
         for (EnumExchangePart part : EnumExchangePart.values()) {
-            TYPE_EXCHANGE_PART.putConstant(part.getName(), part);
+            TYPE_EXCHANGE_PART.putConstant(part.asString(), part);
+            TYPE_EXCHANGE_PART.putConstant(part.name(), part);
         }
-        FUNCTION_CONTEXT = new FunctionContext("heat_exchange", DefaultContexts.createWithAll(), TYPE_EXCHANGE_PART);
+        FUNCTION_CONTEXT = new FunctionContext("heat_exchange", DefaultContexts.createWithAll(),
+            ExpressionCompat.ENUM_FACING, TYPE_EXCHANGE_PART);
         VAR_CONNECTED_LEFT = FUNCTION_CONTEXT.putVariableBoolean("connected_left");
         VAR_CONNECTED_RIGHT = FUNCTION_CONTEXT.putVariableBoolean("connected_right");
         VAR_CONNECTED_UP = FUNCTION_CONTEXT.putVariableBoolean("connected_up");
         VAR_CONNECTED_DOWN = FUNCTION_CONTEXT.putVariableBoolean("connected_down");
         VAR_PART = FUNCTION_CONTEXT.putVariableObject("part", EnumExchangePart.class);
-        VAR_DIRECTION = FUNCTION_CONTEXT.putVariableObject("direction", EnumFacing.class);
+        VAR_DIRECTION = FUNCTION_CONTEXT.putVariableObject("direction", Direction.class);
     }
-
-    private final TextureAtlasSprite particle;
+    private final BakedModel fallback;
     private final List<List<BakedQuad>> cache = new ArrayList<>();
-
-    public ModelHeatExchange() {
-        super(ImmutableList.of(), TRANSFORM_BLOCK, false);
-
-        VAR_CONNECTED_DOWN.value = false;
-        VAR_CONNECTED_UP.value = false;
-        VAR_CONNECTED_LEFT.value = false;
-        VAR_CONNECTED_RIGHT.value = false;
-        VAR_PART.value = EnumExchangePart.MIDDLE;
-        VAR_DIRECTION.value = EnumFacing.NORTH;
-
-        if (BCFactoryModels.HEAT_EXCHANGE_STATIC.getCutoutQuads().length == 0) {
-            particle = Minecraft.getMinecraft().getTextureMapBlocks().getMissingSprite();
-        } else {
-            particle = BCFactoryModels.HEAT_EXCHANGE_STATIC.getCutoutQuads()[0].toBakedItem().getSprite();
-        }
-
-        for (int i = 0; i < 4 * 8 * 3; i++) {
-            boolean connectedUpDown = (i & 4) == 4;
-            EnumExchangePart part = EnumExchangePart.values()[i / (8 * 4)];
-            VAR_CONNECTED_LEFT.value = (i & 1) == 1;
-            VAR_CONNECTED_RIGHT.value = (i & 2) == 2;
-            VAR_CONNECTED_UP.value = connectedUpDown && part == EnumExchangePart.END;
-            VAR_CONNECTED_DOWN.value = connectedUpDown && part == EnumExchangePart.START;
+    private Object cachedModel;
+    public ModelHeatExchange(BakedModel fallback) {
+        super(List.of(), fallback == null ? TRANSFORM_DEFAULT : fallback.getTransformation(), true);
+        this.fallback = fallback;
+    }
+    private void rebuild() {
+        var holder = BCFactoryModels.HEAT_EXCHANGE_STATIC;
+        if (!holder.hasBakedQuads()) return;
+        Object model = holder.getModel();
+        if (cachedModel == model) return;
+        cache.clear();
+        for (int i = 0; i < 96; i++) {
+            EnumExchangePart part = EnumExchangePart.values()[i / 32];
+            VAR_CONNECTED_LEFT.value = (i & 1) != 0;
+            VAR_CONNECTED_RIGHT.value = (i & 2) != 0;
+            VAR_CONNECTED_UP.value = (i & 4) != 0 && part == EnumExchangePart.END;
+            VAR_CONNECTED_DOWN.value = (i & 4) != 0 && part == EnumExchangePart.START;
             VAR_PART.value = part;
-            VAR_DIRECTION.value = EnumFacing.getHorizontal((i / 8) & 3);
+            VAR_DIRECTION.value = Direction.fromHorizontal((i / 8) & 3);
             List<BakedQuad> quads = new ArrayList<>();
-
-            for (MutableQuad quad : BCFactoryModels.HEAT_EXCHANGE_STATIC.getCutoutQuads()) {
-                quad.multShade();
-                quads.add(quad.toBakedBlock());
-            }
-
-            cache.add(quads);
+            for (MutableQuad quad : holder.getCutoutQuads()) quads.add(quad.toBakedBlock());
+            cache.add(List.copyOf(quads));
+        }
+        cachedModel = model;
+    }
+    @Override public List<BakedQuad> getQuads(BlockState state, Direction side, Random random) {
+        if (side != null) return List.of();
+        // Chunk mesh workers share the expression inputs and cache.
+        synchronized (FUNCTION_CONTEXT) {
+            rebuild();
+            if (cache.isEmpty()) return List.of();
+            int index = state == null ? 32 + Direction.NORTH.getHorizontal() * 8
+                : (state.get(BlockHeatExchange.PROP_CONNECTED_LEFT) ? 1 : 0)
+                | (state.get(BlockHeatExchange.PROP_CONNECTED_RIGHT) ? 2 : 0)
+                | (state.get(BlockHeatExchange.PROP_CONNECTED_Y) ? 4 : 0)
+                | state.get(BlockBCBase_Neptune.PROP_FACING).getHorizontal() * 8
+                | state.get(BlockHeatExchange.PROP_PART).ordinal() * 32;
+            return cache.get(index);
         }
     }
-
-    @Override
-    public TextureAtlasSprite getParticleTexture() {
-        return particle;
-    }
-
-    @Override
-    public List<BakedQuad> getQuads(IBlockState state, EnumFacing side, long rand) {
-        if (side != null) {
-            return ImmutableList.of();
+    @Override public Sprite getParticleSprite() {
+        synchronized (FUNCTION_CONTEXT) {
+            rebuild();
+            if (!cache.isEmpty() && !cache.get(32).isEmpty()) return cache.get(32).get(0).getSprite();
+            return fallback == null ? buildcraft.lib.compat.McTextureCompat.getMissingSprite() : fallback.getParticleSprite();
         }
-        return cache.get(getIndexOf(state));
     }
-
-    private static int getIndexOf(IBlockState state) {
-        return (state.getValue(BlockHeatExchange.PROP_CONNECTED_LEFT) ? 1 : 0)//
-            | (state.getValue(BlockHeatExchange.PROP_CONNECTED_RIGHT) ? 2 : 0)//
-            | (state.getValue(BlockHeatExchange.PROP_CONNECTED_Y) ? 4 : 0)//
-            | (state.getValue(BlockBCBase_Neptune.PROP_FACING).getHorizontalIndex() * 8)//
-            | (state.getValue(BlockHeatExchange.PROP_PART).ordinal() * 8 * 4)//
-        ;
-    }
+    @Override public boolean isSideLit() { return true; }
+    @Override public boolean useAmbientOcclusion() { return true; }
 }

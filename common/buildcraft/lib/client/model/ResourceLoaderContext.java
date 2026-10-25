@@ -1,39 +1,47 @@
 /*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ * Copyright (c) 2017 SpaceToad and the BuildCraft team.
+ * This Source Code Form is subject to the Mozilla Public License, v. 2.0.
  */
-
 package buildcraft.lib.client.model;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.HashSet;
-import java.util.Set;
-
 import com.google.gson.JsonSyntaxException;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.util.Identifier;
 
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.resources.IResource;
-import net.minecraft.util.ResourceLocation;
+/** Tracks active parent loads, while allowing different branches to share a parent. */
+public final class ResourceLoaderContext {
+    @FunctionalInterface
+    public interface ResourceOpener { InputStream open(Identifier location) throws IOException; }
 
-public class ResourceLoaderContext {
-    private final Set<ResourceLocation> loaded = new HashSet<>();
-    private final Deque<ResourceLocation> loadingStack = new ArrayDeque<>();
+    private final ResourceOpener resources;
+    private final Deque<Identifier> active = new ArrayDeque<>();
 
-    public InputStreamReader startLoading(ResourceLocation location) throws IOException {
-        if (!loaded.add(location)) {
-            throw new JsonSyntaxException("Already loaded " + location + " from " + loadingStack.peek());
-        }
-        loadingStack.push(location);
-        IResource res = Minecraft.getMinecraft().getResourceManager().getResource(location);
-        return new InputStreamReader(res.getInputStream(), StandardCharsets.UTF_8);
+    public ResourceLoaderContext() {
+        this(location -> MinecraftClient.getInstance().getResourceManager().getResourceOrThrow(location).getInputStream());
     }
+    public ResourceLoaderContext(ResourceOpener resources) { this.resources = resources; }
 
-    public void finishLoading() {
-        loadingStack.pop();
+    public InputStreamReader startLoading(Identifier location) throws IOException {
+        if (active.contains(location)) throw new JsonSyntaxException("Cyclic model parent: " + location + " in " + active);
+        if (active.size() >= 64) throw new JsonSyntaxException("Model parent nesting exceeds 64 at " + location);
+        InputStream stream = resources.open(location);
+        active.push(location);
+        return new InputStreamReader(stream, StandardCharsets.UTF_8) {
+            private boolean closed;
+            @Override public void close() throws IOException {
+                if (closed) return;
+                closed = true;
+                try { super.close(); }
+                finally {
+                    if (!active.pop().equals(location)) throw new IllegalStateException("Model resources closed out of order");
+                }
+            }
+        };
     }
 }

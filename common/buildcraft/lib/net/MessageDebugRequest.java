@@ -1,66 +1,22 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
 package buildcraft.lib.net;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Objects;
+import net.fabricmc.fabric.api.networking.v1.*;
+import net.minecraft.network.PacketByteBuf;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.math.*;
 
-import io.netty.buffer.ByteBuf;
-
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.math.BlockPos;
-
-import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
-
-import buildcraft.api.tiles.IDebuggable;
-
-import buildcraft.lib.item.ItemDebugger;
-
-public class MessageDebugRequest implements IMessage {
-    private BlockPos pos;
-    private EnumFacing side;
-
-    @SuppressWarnings("unused")
-    public MessageDebugRequest() {}
-
-    public MessageDebugRequest(BlockPos pos, EnumFacing side) {
-        this.pos = pos;
-        this.side = side;
+/** A single nearby block query, tied to the world in which the player aimed it. */
+public record MessageDebugRequest(Identifier dimension, BlockPos pos, Direction side) implements FabricPacket {
+    public static final PacketType<MessageDebugRequest> TYPE = PacketType.create(new Identifier("buildcraft", "debug_request"), MessageDebugRequest::read);
+    public MessageDebugRequest {
+        Objects.requireNonNull(dimension); pos = pos.toImmutable(); Objects.requireNonNull(side);
     }
-
-    @Override
-    public void toBytes(ByteBuf buffer) {
-        PacketBufferBC buf = PacketBufferBC.asPacketBufferBc(buffer);
-        buf.writeBlockPos(pos);
-        buf.writeEnumValue(side);
+    public static MessageDebugRequest read(PacketByteBuf buffer) {
+        var result = new MessageDebugRequest(buffer.readIdentifier(), buffer.readBlockPos(), buffer.readEnumConstant(Direction.class));
+        if (buffer.isReadable()) throw new IllegalArgumentException("Trailing debug query data");
+        return result;
     }
-
-    @Override
-    public void fromBytes(ByteBuf buffer) {
-        PacketBufferBC buf = PacketBufferBC.asPacketBufferBc(buffer);
-        pos = buf.readBlockPos();
-        side = buf.readEnumValue(EnumFacing.class);
-    }
-
-    public static final IMessageHandler<MessageDebugRequest, MessageDebugResponse> HANDLER = (message, ctx) -> {
-        EntityPlayer player = ctx.getServerHandler().player;
-        if (!ItemDebugger.isShowDebugInfo(player)) {
-            return new MessageDebugResponse();
-        }
-        TileEntity tile = player.world.getTileEntity(message.pos);
-        if (tile instanceof IDebuggable) {
-            List<String> left = new ArrayList<>();
-            List<String> right = new ArrayList<>();
-            ((IDebuggable) tile).getDebugInfo(left, right, message.side);
-            return new MessageDebugResponse(left, right);
-        }
-        return null;
-    };
+    public void write(PacketByteBuf buffer) { buffer.writeIdentifier(dimension); buffer.writeBlockPos(pos); buffer.writeEnumConstant(side); }
+    public PacketType<?> getType() { return TYPE; }
 }

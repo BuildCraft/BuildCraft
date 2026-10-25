@@ -1,1041 +1,409 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0
+ * Native Fabric transport remake by FelixMantra. */
 package buildcraft.transport.pipe.flow;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.EnumMap;
-import java.util.EnumSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-
-import javax.annotation.Nonnull;
+import java.util.*;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
-
-import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.network.PacketBuffer;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.ActionResult;
-import net.minecraft.util.EnumActionResult;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.NonNullList;
-import net.minecraft.util.math.Vec3d;
-import net.minecraft.util.text.TextFormatting;
-import net.minecraft.world.World;
-
-import net.minecraftforge.common.capabilities.Capability;
-import net.minecraftforge.fluids.Fluid;
-import net.minecraftforge.fluids.FluidStack;
-import net.minecraftforge.fluids.capability.IFluidHandler;
-import net.minecraftforge.fluids.capability.IFluidTankProperties;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
-import buildcraft.api.core.BCLog;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
+import net.fabricmc.fabric.api.transfer.v1.fluid.*;
+import net.fabricmc.fabric.api.transfer.v1.storage.*;
+import net.fabricmc.fabric.api.transfer.v1.transaction.*;
+import net.fabricmc.fabric.api.transfer.v1.transaction.base.SnapshotParticipant;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.network.PacketByteBuf;
+import net.minecraft.util.math.*;
 import buildcraft.api.core.EnumPipePart;
-import buildcraft.api.core.IFluidFilter;
-import buildcraft.api.core.IFluidHandlerAdv;
 import buildcraft.api.core.SafeTimeTracker;
 import buildcraft.api.tiles.IDebuggable;
-import buildcraft.api.transport.pipe.IFlowFluid;
-import buildcraft.api.transport.pipe.IPipe;
-import buildcraft.api.transport.pipe.PipeApi;
-import buildcraft.api.transport.pipe.PipeApi.FluidTransferInfo;
-import buildcraft.api.transport.pipe.PipeEventFluid;
-import buildcraft.api.transport.pipe.PipeEventFluid.OnMoveToCentre;
-import buildcraft.api.transport.pipe.PipeEventFluid.PreMoveToCentre;
-import buildcraft.api.transport.pipe.PipeEventHandler;
-import buildcraft.api.transport.pipe.PipeEventStatement;
-import buildcraft.api.transport.pipe.PipeFlow;
-
-import buildcraft.lib.misc.CapUtil;
-import buildcraft.lib.misc.LocaleUtil;
-import buildcraft.lib.misc.MathUtil;
-import buildcraft.lib.misc.StringUtilBC;
-import buildcraft.lib.misc.VecUtil;
-import buildcraft.lib.net.PacketBufferBC;
+import buildcraft.api.transport.pipe.*;
 import buildcraft.lib.net.cache.BuildCraftObjectCaches;
-import buildcraft.lib.net.cache.NetworkedObjectCache;
-
-import buildcraft.core.BCCoreConfig;
-import buildcraft.core.BCCoreItems;
 import buildcraft.transport.BCTransportStatements;
 
+/** Seven delayed sections, with native transactional boundaries. All amounts are exact droplets. */
 public class PipeFlowFluids extends PipeFlow implements IFlowFluid, IDebuggable {
-
     private static final int DIRECTION_COOLDOWN = 60;
-    private static final int COOLDOWN_INPUT = -DIRECTION_COOLDOWN;
-    private static final int COOLDOWN_OUTPUT = DIRECTION_COOLDOWN;
-
-    private static final ActionResult<FluidStack> FAILED_EXTRACT = new ActionResult<>(EnumActionResult.FAIL, null);
-    private static final ActionResult<FluidStack> PASSED_EXTRACT = new ActionResult<>(EnumActionResult.PASS, null);
-
     public static final int NET_FLUID_AMOUNTS = 2;
-
-    /** The number of pixels the fluid moves by per millisecond */
     public static final double FLOW_MULTIPLIER = 0.016;
-
-    private final FluidTransferInfo fluidTransferInfo = PipeApi.getFluidTransferInfo(pipe.getDefinition());
-
-    /* Default to an additional second of fluid inserting and removal. This means that (for a normal pipe like cobble)
-     * it will be 20 * (10 + 12) = 20 * 22 = 440 - oh that's not good is it */
-    public final int capacity = Math.max(Fluid.BUCKET_VOLUME, fluidTransferInfo.transferPerTick * (10));// TEMP!
-
-    private final Map<EnumPipePart, Section> sections = new EnumMap<>(EnumPipePart.class);
-    private FluidStack currentFluid;
-    private int currentDelay;
-    private final SafeTimeTracker tracker = new SafeTimeTracker(BCCoreConfig.networkUpdateRate, 4);
-
-    // Client fields for interpolating amounts
+    private final PipeApi.FluidTransferInfo info = PipeApi.getFluidTransferInfo(pipe.getDefinition());
+    private final int rate = Math.multiplyExact(info.transferPerTick, 81);
+    public final int capacity = Math.max((int) FluidConstants.BUCKET, Math.multiplyExact(rate, 10));
+    private final int delay = Math.max(1, Math.min(1200, (int) info.transferDelayMultiplier));
+    private final EnumMap<EnumPipePart, Section> sections = new EnumMap<>(EnumPipePart.class);
+    private FluidVariant currentFluid, lastSentFluid;
+    private final SafeTimeTracker tracker = new SafeTimeTracker(10, 4);
     private long lastMessage, lastMessageMinus1;
-    private NetworkedObjectCache<FluidStack>.Link clientFluid = null;
+    private Supplier<FluidVariant> clientFluid;
+
+    private record SectionState(int amount, int time, int direction, int[] incoming) {}
+    private record FlowState(FluidVariant fluid, List<SectionState> sections) {}
+    private final SnapshotParticipant<FlowState> snapshots = new SnapshotParticipant<>() {
+        @Override protected FlowState createSnapshot() {
+            var states = new ArrayList<SectionState>();
+            for (var s : sections.values()) states.add(new SectionState(s.amount, s.time, s.direction, s.incoming.clone()));
+            return new FlowState(currentFluid, states);
+        }
+        @Override protected void readSnapshot(FlowState state) {
+            currentFluid = state.fluid();
+            int index = 0;
+            for (var s : sections.values()) {
+                var saved = state.sections().get(index++);
+                s.amount = saved.amount(); s.time = saved.time(); s.direction = saved.direction();
+                s.incoming = saved.incoming().clone(); s.pending = Arrays.stream(s.incoming).sum();
+            }
+        }
+        @Override protected void onFinalCommit() { pipe.getHolder().getPipeTile().markDirty(); }
+    };
 
     public PipeFlowFluids(IPipe pipe) {
         super(pipe);
-        for (EnumPipePart part : EnumPipePart.VALUES) {
-            sections.put(part, new Section(part));
-        }
+        if (rate <= 0) throw new IllegalArgumentException("Fluid pipe rate must be positive");
+        for (var part : EnumPipePart.VALUES) sections.put(part, new Section(part));
     }
 
-    public PipeFlowFluids(IPipe pipe, NBTTagCompound nbt) {
-        super(pipe, nbt);
-        for (EnumPipePart part : EnumPipePart.VALUES) {
-            sections.put(part, new Section(part));
+    public PipeFlowFluids(IPipe pipe, NbtCompound nbt) {
+        this(pipe);
+        if (nbt.contains("fluid")) {
+            var fluid = FluidVariant.fromNbt(nbt.getCompound("fluid"));
+            if (!fluid.isBlank()) currentFluid = fluid;
         }
-        if (nbt.hasKey("fluid")) {
-            setFluid(FluidStack.loadFluidStackFromNBT(nbt.getCompoundTag("fluid")));
-        } else {
-            setFluid(null);
-        }
-
-        for (EnumPipePart part : EnumPipePart.VALUES) {
-            int direction = part.getIndex();
-            if (nbt.hasKey("tank[" + direction + "]")) {
-                NBTTagCompound compound = nbt.getCompoundTag("tank[" + direction + "]");
-                if (compound.hasKey("FluidType")) {
-                    FluidStack stack = FluidStack.loadFluidStackFromNBT(compound);
-                    if (currentFluid == null) {
-                        setFluid(stack);
-                    }
-                    if (stack != null && stack.isFluidEqual(currentFluid)) {
-                        sections.get(part).readFromNbt(compound);
-                    }
-                } else {
-                    sections.get(part).readFromNbt(compound);
-                }
-            }
-        }
+        if (currentFluid != null) for (var part : EnumPipePart.VALUES)
+            sections.get(part).readNbt(nbt.getCompound("tank[" + part.getIndex() + "]"), nbt.getInt("fluid_format") == 1);
+        clearIfEmpty();
     }
 
-    @Override
-    public NBTTagCompound writeToNbt() {
-        NBTTagCompound nbt = super.writeToNbt();
-
+    @Override public NbtCompound writeToNbt() {
+        var nbt = super.writeToNbt();
+        nbt.putInt("fluid_format", 1);
         if (currentFluid != null) {
-            NBTTagCompound fluidTag = new NBTTagCompound();
-            currentFluid.writeToNBT(fluidTag);
-            nbt.setTag("fluid", fluidTag);
-
-            for (EnumPipePart part : EnumPipePart.VALUES) {
-                int direction = part.getIndex();
-                NBTTagCompound subTag = new NBTTagCompound();
-                sections.get(part).writeToNbt(subTag);
-                nbt.setTag("tank[" + direction + "]", subTag);
-            }
+            nbt.put("fluid", currentFluid.toNbt());
+            for (var part : EnumPipePart.VALUES) nbt.put("tank[" + part.getIndex() + "]", sections.get(part).writeNbt());
         }
-
         return nbt;
     }
 
-    @Override
-    public boolean canConnect(EnumFacing face, PipeFlow other) {
-        return other instanceof IFlowFluid;
+    public long getAmount() { return sections.values().stream().mapToLong(s -> s.amount).sum(); }
+    public long getAmount(@Nullable Direction side) { return sections.get(EnumPipePart.fromFacing(side)).amount; }
+    public FluidVariant getFluid() { return currentFluid == null ? FluidVariant.blank() : currentFluid; }
+    public boolean doesContainFluid() { return getAmount() > 0; }
+    @Override public void addDrops(List<net.minecraft.item.ItemStack> drops, int fortune) {
+        var shards = net.minecraft.util.collection.DefaultedList.<net.minecraft.item.ItemStack>of();
+        if (currentFluid != null) buildcraft.api.items.FluidItemDrops.addFluidDrops(shards,
+            buildcraft.lib.compat.FluidStackBC.of(currentFluid, getAmount()));
+        drops.addAll(shards);
+    }
+    public Storage<FluidVariant> getStorage(Direction side) { return side == null ? null : sections.get(EnumPipePart.fromFacing(side)); }
+
+    private boolean live() {
+        var holder = pipe.getHolder(); var world = holder.getPipeWorld();
+        return world != null && !world.isClient && !holder.getPipeTile().isRemoved()
+            && world.isChunkLoaded(holder.getPipePos()) && world.getBlockEntity(holder.getPipePos()) == holder.getPipeTile()
+            && holder.getPipe() == pipe;
     }
 
-    @Override
-    public boolean canConnect(EnumFacing face, TileEntity oTile) {
-        return oTile.hasCapability(CapUtil.CAP_FLUIDS, face.getOpposite());
+    private Storage<FluidVariant> neighbour(Direction side, boolean connected) {
+        if (side == null || !live() || connected && !pipe.isConnected(side)) return null;
+        var plug = pipe.getHolder().getPluggable(side);
+        if (plug != null && plug.isBlocking()) return null;
+        var world = pipe.getHolder().getPipeWorld(); var pos = pipe.getHolder().getPipePos().offset(side);
+        if (!world.isChunkLoaded(pos)) return null;
+        return FluidStorage.SIDED.find(world, pos, side.getOpposite());
     }
 
-    @Override
-    public <T> T getCapability(@Nonnull Capability<T> capability, EnumFacing facing) {
-        if (capability == CapUtil.CAP_FLUIDS) {
-            return CapUtil.CAP_FLUIDS.cast(sections.get(EnumPipePart.fromFacing(facing)));
-        }
-        return super.getCapability(capability, facing);
-    }
+    @Override public boolean canConnect(Direction face, PipeFlow other) { return other instanceof IFlowFluid; }
+    @Override public boolean canConnect(Direction face, BlockEntity other) { return neighbour(face, false) != null; }
 
-    @Override
-    public void addDrops(NonNullList<ItemStack> toDrop, int fortune) {
-        super.addDrops(toDrop, fortune);
-        if (currentFluid != null && BCCoreItems.fragileFluidShard != null) {
-            int totalAmount = 0;
-            for (EnumPipePart part : EnumPipePart.VALUES) {
-                totalAmount += sections.get(part).amount;
-            }
-            if (totalAmount > 0) {
-                BCCoreItems.fragileFluidShard.addFluidDrops(toDrop, new FluidStack(currentFluid, totalAmount));
-            }
-        }
-    }
-
-    public boolean doesContainFluid() {
-        for (EnumPipePart part : EnumPipePart.VALUES) {
-            if (sections.get(part).amount > 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    @PipeEventHandler
-    public static void addTriggers(PipeEventStatement.AddTriggerInternal event) {
+    @PipeEventHandler public static void addTriggers(PipeEventStatement.AddTriggerInternal event) {
         event.triggers.add(BCTransportStatements.TRIGGER_FLUIDS_TRAVERSING);
     }
 
-    // IFlowFluid
-
-    @Override
-    public FluidStack tryExtractFluid(int millibuckets, EnumFacing from, FluidStack filter, boolean simulate) {
-        FluidExtractor extractor = (mb, c, handler) -> {
-            FluidStack f = filter == null ? c : filter;
-            return extractSimple(mb, f, handler, simulate);
-        };
-        return tryExtractFluidInternal(millibuckets, from, extractor, simulate).getResult();
+    @Override public long tryExtractFluid(long droplets, Direction from, @Nullable FluidVariant filter, boolean simulate) {
+        return tryExtractFluidAdv(droplets, from, resource -> filter == null || filter.equals(resource), simulate);
     }
 
-    @Override
-    public ActionResult<FluidStack> tryExtractFluidAdv(int millibuckets, EnumFacing from, IFluidFilter filter,
-        boolean simulate) {
-        FluidExtractor extractor = (mb, c, handler) -> {
-            if (c != null) {
-                if (!filter.matches(c)) {
-                    return null;
-                }
-                return extractSimple(mb, c, handler, simulate);
-            }
-            if (handler instanceof IFluidHandlerAdv) {
-                // This will likely be cheaper
-                IFluidHandlerAdv handlerAdv = (IFluidHandlerAdv) handler;
-                return handlerAdv.drain(filter, mb, !simulate);
-            }
-
-            // Search for the first valid fluid
-
-            IFluidTankProperties[] tanks = handler.getTankProperties();
-            if (tanks == null) {
-                return null;
-            }
-            for (IFluidTankProperties tank : tanks) {
-                FluidStack contents = tank.getContents();
-                if (contents != null && filter.matches(contents)) {
-                    FluidStack extracted = extractSimple(mb, contents, handler, simulate);
-                    if (extracted != null) {
-                        return extracted;
-                    }
-                }
-            }
-            return null;
-        };
-        return tryExtractFluidInternal(millibuckets, from, extractor, simulate);
-    }
-
-    @FunctionalInterface
-    private interface FluidExtractor {
-        FluidStack extract(int millibuckets, FluidStack current, IFluidHandler handler);
-    }
-
-    private ActionResult<FluidStack> tryExtractFluidInternal(int millibuckets, EnumFacing from,
-        FluidExtractor extractor, boolean simulate) {
-        if (from == null || millibuckets <= 0) {
-            return FAILED_EXTRACT;
-        }
-        IFluidHandler fluidHandler = pipe.getHolder().getCapabilityFromPipe(from, CapUtil.CAP_FLUIDS);
-        if (fluidHandler == null) {
-            // FIXME: WRONG PLACE!!!
-            return PASSED_EXTRACT;
-        }
-        Section section = sections.get(EnumPipePart.fromFacing(from));
-        Section middle = sections.get(EnumPipePart.CENTER);
-        millibuckets = Math.min(millibuckets, capacity * 2 - section.amount - middle.amount);
-        if (millibuckets <= 0) {
-            return FAILED_EXTRACT;
-        }
-        FluidStack toAdd = extractor.extract(millibuckets, currentFluid, fluidHandler);
-        if (toAdd == null || toAdd.amount <= 0) {
-            return FAILED_EXTRACT;
-        }
-        millibuckets = toAdd.amount;
-        if (currentFluid == null && !simulate) {
-            setFluid(toAdd);
-        }
-        int reallyFilled = section.fillInternal(millibuckets, !simulate);
-        int leftOver = millibuckets - reallyFilled;
-        reallyFilled += middle.fillInternal(leftOver, !simulate);
-        if (!simulate) {
-            section.ticksInDirection = COOLDOWN_INPUT;
-        }
-        if (reallyFilled != millibuckets) {
-            BCLog.logger.warn(
-                "[tryExtractFluidAdv] Filled "
-                + reallyFilled + " != extracted " + millibuckets //
-                + " (handler = " + fluidHandler.getClass() + ") @" + pipe.getHolder().getPipePos()
-            );
-        }
-        return new ActionResult<>(EnumActionResult.SUCCESS, toAdd);
-    }
-
-    private static FluidStack extractSimple(int millibuckets, FluidStack filter, IFluidHandler handler,
-        boolean simulate) {
-        if (filter == null) {
-            return handler.drain(millibuckets, !simulate);
-        }
-        filter = filter.copy();
-        filter.amount = millibuckets;
-        FluidStack drained = handler.drain(filter, !simulate);
-        if (drained != null) {
-            if (!filter.isFluidEqual(filter)) {
-                String detail = "(Filter = " + StringUtilBC.fluidToString(filter);
-                detail += ",\nactually drained = " + StringUtilBC.fluidToString(drained) + ")";
-                detail += ",\nIFluidHandler = " + handler.getClass() + "(" + handler + ")";
-                throw new IllegalStateException("Drained fluid did not equal filter fluid!\n" + detail);
+    @Override public long tryExtractFluidAdv(long droplets, Direction from, Predicate<FluidVariant> filter, boolean simulate) {
+        if (droplets <= 0 || from == null) return 0;
+        var source = neighbour(from, true);
+        if (source == null || !source.supportsExtraction()) return 0;
+        var side = sections.get(EnumPipePart.fromFacing(from)); var centre = sections.get(EnumPipePart.CENTER);
+        long available = Math.min(droplets, (long) capacity * 2 - side.amount - centre.amount);
+        if (available <= 0) return 0;
+        Set<FluidVariant> tried = new HashSet<>();
+        for (var view : source) {
+            var resource = view.getResource();
+            if (resource.isBlank() || !tried.add(resource) || !filter.test(resource)
+                    || currentFluid != null && !currentFluid.equals(resource)) continue;
+            try (var tx = Transaction.openNested(Transaction.getCurrentUnsafe())) {
+                long extracted = source.extract(resource, available, tx);
+                if (extracted <= 0) continue;
+                snapshots.updateSnapshots(tx);
+                if (currentFluid == null) currentFluid = resource;
+                int first = side.fill((int) Math.min(extracted, capacity), false);
+                int second = centre.fill((int) (extracted - first), false);
+                if ((long) first + second != extracted) throw new IllegalStateException("Fluid extraction exceeded pipe capacity");
+                side.direction = -DIRECTION_COOLDOWN;
+                if (!simulate) tx.commit();
+                return extracted;
             }
         }
-        return drained;
+        return 0;
     }
 
-    @Override
-    public int insertFluidsForce(FluidStack fluid, @Nullable EnumFacing from, boolean simulate) {
-        Section s = sections.get(EnumPipePart.CENTER);
-        if (fluid == null || fluid.amount == 0) {
-            return 0;
+    @Override public long insertFluidsForce(FluidVariant resource, long amount, @Nullable Direction from, boolean simulate) {
+        StoragePreconditions.notBlankNotNegative(resource, amount);
+        if (amount == 0 || !live() || currentFluid != null && !currentFluid.equals(resource)) return 0;
+        var centre = sections.get(EnumPipePart.CENTER);
+        int accepted = (int) Math.min(amount, centre.maxFill());
+        if (accepted <= 0) return 0;
+        try (var tx = Transaction.openOuter()) {
+            snapshots.updateSnapshots(tx); currentFluid = resource;
+            centre.fill(accepted, true);
+            if (from != null) sections.get(EnumPipePart.fromFacing(from)).direction = -DIRECTION_COOLDOWN;
+            if (!simulate) tx.commit();
         }
-        if (currentFluid != null && !currentFluid.isFluidEqual(fluid)) {
-            return 0;
-        }
-        if (currentFluid == null && !simulate) {
-            setFluid(fluid.copy());
-        }
-        int filled = s.fill(fluid.amount, !simulate);
-        if (filled == 0) {
-            return 0;
-        }
-        if (simulate) {
-            return filled;
-        }
-        if (from != null) {
-            sections.get(EnumPipePart.fromFacing(from)).ticksInDirection = COOLDOWN_INPUT;
-        }
-        return filled;
+        return accepted;
     }
 
-    @Override
-    @Nullable
-    public FluidStack extractFluidsForce(int min, int max, @Nullable EnumFacing section, boolean simulate) {
-        if (min > max) {
-            throw new IllegalArgumentException("Minimum (" + min + ") > maximum (" + max + ")");
-        }
-        if (max < 0) {
-            return null;
-        }
-        Section s = sections.get(EnumPipePart.fromFacing(section));
-        if (s.amount < min) {
-            return null;
-        }
-        int amount = MathUtil.clamp(s.amount, min, max);
-        FluidStack fluid = new FluidStack(currentFluid, amount);
-        if (!simulate) {
-            s.amount -= amount;
-            s.drainInternal(amount, false);
-            if (s.amount == 0) {
-                boolean isEmpty = true;
-                for (Section s2 : sections.values()) {
-                    isEmpty &= s2.amount == 0;
-                }
-                if (isEmpty) {
-                    setFluid(null);
-                }
+    @Override public FluidVolume extractFluidsForce(long min, long max, @Nullable Direction side, boolean simulate) {
+        if (min < 0 || max < min) throw new IllegalArgumentException("Invalid fluid extraction range");
+        if (!live() || currentFluid == null) return null;
+        var section = sections.get(EnumPipePart.fromFacing(side));
+        int amount = (int) Math.min(max, section.amount);
+        if (amount <= 0 || amount < min) return null;
+        var result = new FluidVolume(currentFluid, amount);
+        if (!simulate) try (var tx = Transaction.openOuter()) {
+            snapshots.updateSnapshots(tx);
+            section.amount -= amount;
+            // Force extraction may take travelling fluid; remove the corresponding delay credits.
+            int remove = Math.max(0, section.pending - section.amount);
+            for (int i = 1; i <= delay && remove > 0; i++) {
+                int slot = (section.time + i) % delay, taken = Math.min(remove, section.incoming[slot]);
+                section.incoming[slot] -= taken; section.pending -= taken; remove -= taken;
             }
+            clearIfEmpty(); tx.commit();
         }
-        return fluid;
+        return result;
     }
 
-    // IDebuggable
-
-    @Override
-    public void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
-        boolean isRemote = pipe.getHolder().getPipeWorld().isRemote;
-
-        FluidStack fluid = isRemote ? getFluidStackForRender() : currentFluid;
-        left.add(" - FluidType = " + (fluid == null ? "empty" : fluid.getLocalizedName()));
-
-        for (EnumPipePart part : EnumPipePart.VALUES) {
-            Section section = sections.get(part);
-            if (section == null) {
-                continue;
-            }
-            StringBuilder line = new StringBuilder(" - " + LocaleUtil.localizeFacing(part.face) + " = ");
-            int amount = isRemote ? section.target : section.amount;
-            line.append(amount > 0 ? TextFormatting.GREEN : "");
-            line.append(amount).append("").append(TextFormatting.RESET).append("mB");
-            line.append(" ").append(section.getCurrentDirection()).append(" (").append(section.ticksInDirection).append(
-                ")"
-            );
-
-            line.append(" [");
-            int last = -1;
-            int skipped = 0;
-
-            for (int i : section.incoming) {
-                if (i != last) {
-                    if (skipped > 0) {
-                        line.append("...").append(skipped).append("... ");
-                        skipped = 0;
-                    }
-                    last = i;
-                    line.append(i).append(", ");
-                } else {
-                    skipped++;
-                }
-            }
-            if (skipped > 0) {
-                line.append("...").append(skipped).append("... ");
-                skipped = 0;
-            }
-            line.append("0]");
-
-            left.add(line.toString());
+    private void clearIfEmpty() {
+        if (getAmount() == 0) {
+            currentFluid = null;
+            for (var s : sections.values()) { Arrays.fill(s.incoming, 0); s.pending = 0; }
         }
     }
 
-    // Rendering
-
-    @SideOnly(Side.CLIENT)
-    public FluidStack getFluidStackForRender() {
-        return clientFluid == null ? null : clientFluid.get();
-    }
-
-    @SideOnly(Side.CLIENT)
-    public double[] getAmountsForRender(float partialTicks) {
-        double[] arr = new double[7];
-        for (EnumPipePart part : EnumPipePart.VALUES) {
-            Section s = sections.get(part);
-            arr[part.getIndex()] = s.clientAmountLast * (1 - partialTicks) + s.clientAmountThis * (partialTicks);
-        }
-        return arr;
-    }
-
-    @SideOnly(Side.CLIENT)
-    public Vec3d[] getOffsetsForRender(float partialTicks) {
-        Vec3d[] arr = new Vec3d[7];
-        for (EnumPipePart part : EnumPipePart.VALUES) {
-            Section s = sections.get(part);
-            if (s.offsetLast != null & s.offsetThis != null) {
-                arr[part.getIndex()] = s.offsetLast.scale(1 - partialTicks).add(s.offsetThis.scale(partialTicks));
-            }
-        }
-        return arr;
-    }
-
-    // Internal logic
-
-    private void setFluid(FluidStack fluid) {
-        currentFluid = fluid;
-        if (fluid != null) {
-            currentDelay = (int) PipeApi.getFluidTransferInfo(pipe.getDefinition()).transferDelayMultiplier;
-            // (int) (fluidTransferInfo.transferDelayMultiplier * fluid.getFluid().getViscosity(fluid) / 100);
-        } else {
-            currentDelay = (int) PipeApi.getFluidTransferInfo(pipe.getDefinition()).transferDelayMultiplier;
-        }
-        for (Section section : sections.values()) {
-            section.incoming = new int[currentDelay];
-            section.currentTime = 0;
-            section.ticksInDirection = 0;
-        }
-    }
-
-    @Override
-    public void onTick() {
-        World world = pipe.getHolder().getPipeWorld();
-        if (world.isRemote) {
-            for (EnumPipePart part : EnumPipePart.VALUES) {
-                sections.get(part).tickClient();
-            }
-            return;
-        }
-
+    @Override public void onTick() {
+        var world = pipe.getHolder().getPipeWorld();
+        if (world.isClient) { for (var s : sections.values()) s.tickClient(); return; }
         if (currentFluid != null) {
-            // int timeSlot = (int) (world.getTotalWorldTime() % currentDelay);
-            int totalFluid = 0;
-            boolean canOutput = false;
-
-            for (EnumPipePart part : EnumPipePart.VALUES) {
-                Section section = sections.get(part);
-                section.currentTime = (section.currentTime + 1) % currentDelay;
-                section.advanceForMovement();
-                totalFluid += section.amount;
-                if (section.getCurrentDirection().canOutput()) {
-                    canOutput = true;
-                }
+            for (var s : sections.values()) {
+                s.time = (s.time + 1) % delay; s.pending -= s.incoming[s.time]; s.incoming[s.time] = 0;
             }
-            if (totalFluid == 0) {
-                setFluid(null);
-            } else {
-                // Fluid movement is split into 3 parts
-                // - move from pipe (to other tiles)
-                // - move from center (to sides)
-                // - move into center (from sides)
-
-                if (canOutput) {
-                    moveFromPipe();
-                }
-                moveFromCenter();
-                moveToCenter();
-            }
-
-            // tick cooldowns
-            for (EnumPipePart part : EnumPipePart.VALUES) {
-                Section section = sections.get(part);
-                if (section.ticksInDirection > 0) {
-                    section.ticksInDirection--;
-                } else if (section.ticksInDirection < 0) {
-                    section.ticksInDirection++;
-                }
-            }
+            moveFromPipe(); moveFromCenter(); moveToCenter(); clearIfEmpty();
+            pipe.getHolder().getPipeTile().markDirty();
         }
-
-        boolean send = false;
-
-        for (EnumPipePart part : EnumPipePart.VALUES) {
-            Section section = sections.get(part);
-            if (section.amount != section.lastSentAmount) {
-                send = true;
-                break;
-            } else {
-                Dir should = Dir.get(section.ticksInDirection);
-                if (section.lastSentDirection != should) {
-                    send = true;
-                    break;
-                }
-            }
+        boolean changed = !Objects.equals(lastSentFluid, currentFluid);
+        for (var s : sections.values()) {
+            s.direction -= Integer.signum(s.direction);
+            changed |= s.amount != s.lastSentAmount || Integer.signum(s.direction) != s.lastSentDirection;
         }
-
-        if (send && tracker.markTimeIfDelay(world)) {
-            // send a net update
-            sendPayload(NET_FLUID_AMOUNTS);
-        }
+        if (changed && tracker.markTimeIfDelay(world)) sendPayload(NET_FLUID_AMOUNTS);
     }
 
     private void moveFromPipe() {
-        for (EnumPipePart part : EnumPipePart.FACES) {
-            Section section = sections.get(part);
-            if (section.getCurrentDirection().canOutput()) {
-                int maxDrain = section.drainInternal(fluidTransferInfo.transferPerTick, false);
-                if (maxDrain <= 0) {
-                    continue;
-                }
-                PipeEventFluid.SideCheck sideCheck = new PipeEventFluid.SideCheck(pipe.getHolder(), this, currentFluid);
-                sideCheck.disallowAllExcept(part.face);
-                pipe.getHolder().fireEvent(sideCheck);
-                if (sideCheck.getOrder().size() == 1) {
-                    IFluidHandler fluidHandler = pipe.getHolder().getCapabilityFromPipe(part.face, CapUtil.CAP_FLUIDS);
-                    if (fluidHandler == null) continue;
-
-                    FluidStack fluidToPush = new FluidStack(currentFluid, maxDrain);
-
-                    if (fluidToPush.amount > 0) {
-                        int filled = fluidHandler.fill(fluidToPush, true);
-                        if (filled > 0) {
-                            section.drainInternal(filled, true);
-                            section.ticksInDirection = COOLDOWN_OUTPUT;
-                        }
-                    }
-                }
+        for (var part : EnumPipePart.FACES) {
+            var section = sections.get(part);
+            int offered = section.maxDrain();
+            if (section.direction < 0 || offered <= 0) continue;
+            var check = new PipeEventFluid.SideCheck(pipe.getHolder(), this, currentFluid);
+            check.disallowAllExcept(part.face); pipe.getHolder().fireEvent(check);
+            if (!check.isAllowed(part.face)) continue;
+            var target = neighbour(part.face, true);
+            if (target == null) continue;
+            try (var tx = Transaction.openOuter()) {
+                int moved = (int) target.insert(currentFluid, offered, tx);
+                if (moved <= 0) continue;
+                snapshots.updateSnapshots(tx);
+                section.amount -= moved; section.direction = DIRECTION_COOLDOWN;
+                tx.commit();
             }
         }
     }
 
     private void moveFromCenter() {
-        Section center = sections.get(EnumPipePart.CENTER);
-        // Split liquids moving to output equally based on flowrate, how much each side can accept and available liquid
-        int totalAvailable = center.getMaxDrained();
-        if (totalAvailable < 1) {
-            return;
+        var centre = sections.get(EnumPipePart.CENTER);
+        int left = centre.maxDrain();
+        if (left <= 0) return;
+        var check = new PipeEventFluid.SideCheck(pipe.getHolder(), this, currentFluid);
+        for (var face : Direction.values()) {
+            var section = sections.get(EnumPipePart.fromFacing(face));
+            var target = neighbour(face, true);
+            boolean accepts = false;
+            if (section.direction >= 0 && section.maxFill() > 0 && target != null) try (var tx = Transaction.openOuter()) {
+                accepts = target.insert(currentFluid, Math.min(left, section.maxFill()), tx) > 0;
+            }
+            if (!accepts) check.disallow(face);
         }
-
-        int flowRate = fluidTransferInfo.transferPerTick;
-        Set<EnumFacing> realDirections = EnumSet.noneOf(EnumFacing.class);
-
-        // Move liquid from the center to the output sides
-        for (EnumFacing direction : EnumFacing.VALUES) {
-            Section section = sections.get(EnumPipePart.fromFacing(direction));
-            if (!section.getCurrentDirection().canOutput()) {
-                continue;
-            }
-            if (
-                section.getMaxFilled() > 0
-                && pipe.getHolder().getCapabilityFromPipe(direction, CapUtil.CAP_FLUIDS) != null
-            ) {
-                realDirections.add(direction);
-            }
-        }
-
-        if (realDirections.size() > 0) {
-            PipeEventFluid.SideCheck sideCheck = new PipeEventFluid.SideCheck(pipe.getHolder(), this, currentFluid);
-            sideCheck.disallowAllExcept(realDirections);
-            pipe.getHolder().fireEvent(sideCheck);
-
-            EnumSet<EnumFacing> set = sideCheck.getOrder();
-
-            List<EnumFacing> random = new ArrayList<>(set);
-            Collections.shuffle(random);
-
-            float min = Math.min(flowRate * realDirections.size(), totalAvailable)
-            / (float) flowRate / realDirections.size();
-
-            for (EnumFacing direction : random) {
-                Section section = sections.get(EnumPipePart.fromFacing(direction));
-                int available = section.fill(flowRate, false);
-                int amountToPush = (int) (available * min);
-                if (amountToPush < 1) {
-                    amountToPush++;
-                }
-
-                amountToPush = center.drainInternal(amountToPush, false);
-                if (amountToPush > 0) {
-                    int filled = section.fill(amountToPush, true);
-                    if (filled > 0) {
-                        center.drainInternal(filled, true);
-                        section.ticksInDirection = COOLDOWN_OUTPUT;
-                    }
-                    // FIXME: This is the animated flow variable
-                    // flow[direction.ordinal()] = 1;
-                }
-            }
+        pipe.getHolder().fireEvent(check);
+        var choices = new ArrayList<>(check.getOrder()); Collections.shuffle(choices);
+        for (int i = 0; i < choices.size() && left > 0; i++) {
+            var section = sections.get(EnumPipePart.fromFacing(choices.get(i)));
+            int offered = (left + choices.size() - i - 1) / (choices.size() - i);
+            int moved = section.fill(offered, true);
+            centre.amount -= moved; left -= moved;
+            if (moved > 0) section.direction = DIRECTION_COOLDOWN;
         }
     }
 
     private void moveToCenter() {
-        int transferInCount = 0;
-        Section center = sections.get(EnumPipePart.CENTER);
-        int spaceAvailable = capacity - center.amount;
-        if (spaceAvailable <= 0 || center.getMaxFilled() <= 0) {
-            return;
+        var centre = sections.get(EnumPipePart.CENTER);
+        int left = centre.maxFill();
+        if (left <= 0) return;
+        int[] offered = new int[6];
+        for (var part : EnumPipePart.FACES) {
+            var section = sections.get(part);
+            if (section.direction <= 0) offered[part.getIndex()] = section.maxDrain();
         }
-        int flowRate = fluidTransferInfo.transferPerTick;
-
-        List<EnumPipePart> faces = new ArrayList<>();
-        Collections.addAll(faces, EnumPipePart.FACES);
-        Collections.shuffle(faces);
-
-        int[] inputPerTick = new int[6];
-        for (EnumPipePart part : faces) {
-            Section section = sections.get(part);
-            inputPerTick[part.getIndex()] = 0;
-            if (section.getCurrentDirection().canInput()) {
-                inputPerTick[part.getIndex()] = section.drainInternal(flowRate, false);
-                if (inputPerTick[part.getIndex()] > 0) {
-                    transferInCount++;
-                }
-            }
+        var pre = new PipeEventFluid.PreMoveToCentre(pipe.getHolder(), this, currentFluid, left, offered.clone(), offered);
+        pipe.getHolder().fireEvent(pre);
+        var choices = new ArrayList<EnumPipePart>();
+        for (var part : EnumPipePart.FACES) if (offered[part.getIndex()] > 0) choices.add(part);
+        Collections.shuffle(choices);
+        int[] leaving = new int[6];
+        for (int i = 0; i < choices.size() && left > 0; i++) {
+            int index = choices.get(i).getIndex();
+            leaving[index] = Math.min(offered[index], (left + choices.size() - i - 1) / (choices.size() - i));
+            left -= leaving[index];
         }
-
-        int[] totalOffered = Arrays.copyOf(inputPerTick, 6);
-        PreMoveToCentre preMove = new PreMoveToCentre(
-            pipe.getHolder(), this, currentFluid, Math.min(flowRate, spaceAvailable), totalOffered, inputPerTick
-        );
-        // Event handlers edit the array in-place
-        pipe.getHolder().fireEvent(preMove);
-
-        int[] fluidLeavingSide = new int[6];
-
-        // Work out how much fluid should leave
-        int left = Math.min(flowRate, spaceAvailable);
-        float min = Math.min(flowRate * transferInCount, spaceAvailable) / (float) flowRate / transferInCount;
-        for (EnumPipePart part : EnumPipePart.FACES) {
-            Section section = sections.get(part);
-            // Move liquid from input sides to the centre
-            int i = part.getIndex();
-            if (inputPerTick[i] > 0) {
-                int amountToDrain = (int) (inputPerTick[i] * min);
-                if (amountToDrain < 1) {
-                    amountToDrain++;
-                }
-                if (amountToDrain > left) {
-                    amountToDrain = left;
-                }
-                int amountToPush = section.drainInternal(amountToDrain, false);
-                if (amountToPush > 0) {
-                    fluidLeavingSide[i] = amountToPush;
-                    left -= amountToPush;
-                }
-            }
-        }
-
-        int[] fluidEnteringCentre = Arrays.copyOf(fluidLeavingSide, 6);
-        OnMoveToCentre move = new OnMoveToCentre(
-            pipe.getHolder(), this, currentFluid, fluidLeavingSide, fluidEnteringCentre
-        );
-        pipe.getHolder().fireEvent(move);
-
-        for (EnumPipePart part : EnumPipePart.FACES) {
-            Section section = sections.get(part);
-            int i = part.getIndex();
-            int leaving = fluidLeavingSide[i];
-            if (leaving > 0) {
-                int actuallyDrained = section.drainInternal(leaving, true);
-                if (actuallyDrained != leaving) {
-                    throw new IllegalStateException(
-                        "Couldn't drain " + leaving + " from " + part + ", only drained " + actuallyDrained
-                    );
-                }
-                if (actuallyDrained > 0) {
-                    section.ticksInDirection = COOLDOWN_INPUT;
-                }
-                int entering = fluidEnteringCentre[i];
-                if (entering > 0) {
-                    int actuallyFilled = center.fill(entering, true);
-                    if (actuallyFilled != entering) {
-                        throw new IllegalStateException(
-                            "Couldn't fill " + entering + " from " + part + ", only filled " + actuallyFilled
-                        );
-                    }
-                }
-            }
+        int[] entering = leaving.clone();
+        pipe.getHolder().fireEvent(new PipeEventFluid.OnMoveToCentre(pipe.getHolder(), this, currentFluid, leaving, entering));
+        for (var part : EnumPipePart.FACES) {
+            int i = part.getIndex(); var section = sections.get(part);
+            if (leaving[i] <= 0) continue;
+            section.amount -= leaving[i]; section.direction = -DIRECTION_COOLDOWN;
+            if (centre.fill(entering[i], true) != entering[i]) throw new IllegalStateException("Fluid routing exceeded centre capacity");
         }
     }
 
-    @Override
-    public void writePayload(int id, PacketBuffer buf, Side side) {
-        PacketBufferBC buffer = PacketBufferBC.asPacketBufferBc(buf);
-        if (side == Side.SERVER) {
-            if (id == NET_FLUID_AMOUNTS || id == NET_ID_FULL_STATE) {
-                boolean full = id == NET_ID_FULL_STATE;
-                if (currentFluid == null) {
-                    buffer.writeBoolean(false);
-                } else {
-                    buffer.writeBoolean(true);
-                    buffer.writeInt(BuildCraftObjectCaches.CACHE_FLUIDS.server().store(currentFluid));
-                }
-                for (EnumPipePart part : EnumPipePart.VALUES) {
-                    Section section = sections.get(part);
-                    if (full) {
-                        buffer.writeShort(section.amount);
-                    } else if (section.amount == section.lastSentAmount) {
-                        buffer.writeBoolean(false);
-                    } else {
-                        buffer.writeBoolean(true);
-                        buffer.writeShort(section.amount);
-                        section.lastSentAmount = section.amount;
-                    }
-                    Dir should = Dir.get(section.ticksInDirection);
-                    buffer.writeEnumValue(should); // This writes out 2 bits so don't bother with a boolean flag
-                    section.lastSentDirection = should;
-                }
-            }
+    @Override public void writePayload(int id, PacketByteBuf buffer, EnvType side) {
+        if (side != EnvType.SERVER || id < 0 || id > NET_FLUID_AMOUNTS) return;
+        buffer.writeBoolean(currentFluid != null);
+        if (currentFluid != null) buffer.writeVarInt(BuildCraftObjectCaches.storeFluid(currentFluid));
+        for (var part : EnumPipePart.VALUES) {
+            var s = sections.get(part);
+            buffer.writeVarInt(s.amount); buffer.writeByte(Integer.signum(s.direction) + 1);
+            if (id != NET_ID_FULL_STATE) { s.lastSentAmount = s.amount; s.lastSentDirection = Integer.signum(s.direction); }
         }
+        if (id != NET_ID_FULL_STATE) lastSentFluid = currentFluid;
     }
 
-    @Override
-    public void readPayload(int id, PacketBuffer buf, Side side) throws IOException {
-        PacketBufferBC buffer = PacketBufferBC.asPacketBufferBc(buf);
-        if (side == Side.CLIENT) {
-            if (id == NET_FLUID_AMOUNTS || id == NET_ID_FULL_STATE) {
-                boolean full = id == NET_ID_FULL_STATE;
-                if (buffer.readBoolean()) {
-                    int fluidId = buffer.readInt();
-                    clientFluid = BuildCraftObjectCaches.CACHE_FLUIDS.client().retrieve(fluidId);
-                }
-                for (EnumPipePart part : EnumPipePart.VALUES) {
-                    Section section = sections.get(part);
-                    if (full || buffer.readBoolean()) {
-                        section.target = buffer.readShort();
-                        if (full) {
-                            section.clientAmountLast = section.clientAmountThis = section.target;
-                        }
-                    }
-
-                    Dir dir = buffer.readEnumValue(Dir.class);
-                    section.ticksInDirection = dir == Dir.NONE ? 0 : dir == Dir.IN ? COOLDOWN_INPUT : COOLDOWN_OUTPUT;
-                }
-                lastMessageMinus1 = lastMessage;
-                lastMessage = pipe.getHolder().getPipeWorld().getTotalWorldTime();
-            }
+    @Override public void readPayload(int id, PacketByteBuf buffer, EnvType side) throws IOException {
+        if (side != EnvType.CLIENT || id < 0 || id > NET_FLUID_AMOUNTS) return;
+        boolean hasFluid = buffer.readBoolean();
+        int fluidId = hasFluid ? buffer.readVarInt() : 0;
+        if (fluidId < 0) throw new IOException("Negative pipe fluid cache ID");
+        int[] amounts = new int[7], directions = new int[7];
+        for (var part : EnumPipePart.VALUES) {
+            int i = part.getIndex(); amounts[i] = buffer.readVarInt(); directions[i] = buffer.readUnsignedByte();
+            if (amounts[i] < 0 || amounts[i] > capacity || directions[i] > 2 || !hasFluid && amounts[i] != 0)
+                throw new IOException("Invalid fluid pipe section snapshot");
         }
+        clientFluid = hasFluid ? BuildCraftObjectCaches.retrieveFluid(fluidId) : null;
+        for (var part : EnumPipePart.VALUES) {
+            var s = sections.get(part); s.target = amounts[part.getIndex()];
+            s.direction = (directions[part.getIndex()] - 1) * DIRECTION_COOLDOWN;
+            if (id == NET_ID_FULL_STATE) s.clientAmountLast = s.clientAmountThis = s.target;
+        }
+        lastMessageMinus1 = lastMessage;
+        var world = pipe.getHolder().getPipeWorld(); lastMessage = world == null ? 0 : world.getTime();
     }
 
-    /** Holds data about a single section of this pipe. */
-    class Section implements IFluidHandler {
+    @Environment(EnvType.CLIENT) public FluidVariant getFluidStackForRender() { return clientFluid == null ? null : clientFluid.get(); }
+    @Environment(EnvType.CLIENT) public double[] getAmountsForRender(float partialTicks) {
+        double[] result = new double[7];
+        for (var part : EnumPipePart.VALUES) { var s = sections.get(part); result[part.getIndex()] = s.clientAmountLast * (1-partialTicks) + s.clientAmountThis * partialTicks; }
+        return result;
+    }
+    @Environment(EnvType.CLIENT) public Vec3d[] getOffsetsForRender(float partialTicks) {
+        Vec3d[] result = new Vec3d[7];
+        for (var part : EnumPipePart.VALUES) { var s = sections.get(part); result[part.getIndex()] = s.offsetLast.multiply(1-partialTicks).add(s.offset.multiply(partialTicks)); }
+        return result;
+    }
+    @Override public void getDebugInfo(List<String> left, List<String> right, Direction side) {
+        left.add("Fluid = " + getFluid());
+        for (var part : EnumPipePart.VALUES) { var s = sections.get(part); left.add(part + " = " + s.amount + " droplets (" + s.pending + " travelling), direction=" + s.direction); }
+    }
+
+    private final class Section implements Storage<FluidVariant>, StorageView<FluidVariant> {
         final EnumPipePart part;
-
-        int amount = 0;
-
-        int lastSentAmount = 0;
-
-        Dir lastSentDirection = Dir.NONE;
-
-        int currentTime = 0;
-
-        /** Map of [time] -> [amount inserted]. Used to implement the delayed fluid travelling. */
-        int[] incoming = new int[1];
-
-        int incomingTotalCache = 0;
-
-        /** If 0 then fluids can move from this in either direction. If less than 0 then fluids can only move into this
-         * section from other tiles, and outputs to other sections. If greater than 0 then fluids can only move out of
-         * this section into other tiles. */
-        int ticksInDirection = 0;
-
-        // Client side fields
-
-        /** Used to interpolate between {@link #clientAmountThis} and {@link #clientAmountLast} for rendering. */
-        int clientAmountThis, clientAmountLast;
-
-        /** Holds the amount of fluid was last sent to us from the sever */
-        int target = 0;
-
-        Vec3d offsetLast, offsetThis;
-
-        Section(EnumPipePart part) {
-            this.part = part;
+        int amount, time, pending, direction, lastSentAmount, lastSentDirection;
+        int[] incoming = new int[delay];
+        int target, clientAmountThis, clientAmountLast;
+        Vec3d offset = Vec3d.ZERO, offsetLast = Vec3d.ZERO;
+        Section(EnumPipePart part) { this.part = part; }
+        int maxFill() { return Math.max(0, Math.min(capacity-amount, rate-incoming[time])); }
+        int maxDrain() { return Math.max(0, Math.min(amount-pending, rate)); }
+        int fill(int offered, boolean limited) {
+            int filled = Math.max(0, Math.min(offered, limited ? maxFill() : capacity-amount));
+            incoming[time] += filled; pending += filled; amount += filled;
+            return filled;
         }
-
-        void writeToNbt(NBTTagCompound nbt) {
-            nbt.setShort("capacity", (short) amount);
-            nbt.setShort("lastSentAmount", (short) lastSentAmount);
-            nbt.setShort("ticksInDirection", (short) ticksInDirection);
-            
-            for (int i = 0; i < incoming.length; ++i) {
-                nbt.setShort("in[" + i + "]", (short) incoming[i]);
-            }
+        @Override public long insert(FluidVariant resource, long max, TransactionContext tx) {
+            StoragePreconditions.notBlankNotNegative(resource, max);
+            if (max == 0 || !live() || direction > 0 || !pipe.isConnected(part.face)
+                || currentFluid != null && !currentFluid.equals(resource)) return 0;
+            var plug = pipe.getHolder().getPluggable(part.face);
+            if (plug != null && plug.isBlocking()) return 0;
+            var event = new PipeEventFluid.TryInsert(pipe.getHolder(), PipeFlowFluids.this, part.face, resource, max);
+            pipe.getHolder().fireEvent(event);
+            if (event.isCanceled()) return 0;
+            int accepted = (int) Math.min(max, maxFill());
+            if (accepted <= 0) return 0;
+            snapshots.updateSnapshots(tx); currentFluid = resource;
+            fill(accepted, true); direction = -DIRECTION_COOLDOWN;
+            return accepted;
         }
-
-        void readFromNbt(NBTTagCompound nbt) {
-            this.amount = nbt.getShort("capacity");
-            this.lastSentAmount = nbt.getShort("lastSentAmount");
-            this.ticksInDirection = nbt.getShort("ticksInDirection");
-
-            incomingTotalCache = 0;
-            for (int i = 0; i < incoming.length; ++i) {
-                incomingTotalCache += incoming[i] = nbt.getShort("in[" + i + "]");
-            }
+        @Override public long extract(FluidVariant resource, long max, TransactionContext tx) { StoragePreconditions.notBlankNotNegative(resource, max); return 0; }
+        @Override public boolean supportsExtraction() { return false; }
+        @Override public boolean isResourceBlank() { return !live() || amount == 0 || currentFluid == null; }
+        @Override public FluidVariant getResource() { return isResourceBlank() ? FluidVariant.blank() : currentFluid; }
+        @Override public long getAmount() { return live() ? amount : 0; }
+        @Override public long getCapacity() { return live() ? capacity : 0; }
+        @Override public Iterator<StorageView<FluidVariant>> iterator() { return Collections.<StorageView<FluidVariant>>singleton(this).iterator(); }
+        NbtCompound writeNbt() {
+            var nbt = new NbtCompound(); nbt.putInt("capacity", amount); nbt.putInt("time", time); nbt.putInt("ticksInDirection", direction);
+            for (int i=0;i<delay;i++) nbt.putInt("in["+i+"]", incoming[i]);
+            return nbt;
         }
-
-        /** @return The maximum amount of fluid that can be inserted into this pipe on this tick. */
-        int getMaxFilled() {
-            int availableTotal = capacity - amount;
-            int availableThisTick = fluidTransferInfo.transferPerTick - incoming[currentTime];
-            return Math.min(availableTotal, availableThisTick);
+        void readNbt(NbtCompound nbt, boolean droplets) {
+            amount = savedAmount(nbt.getLong("capacity"), droplets, capacity);
+            time = Math.floorMod(nbt.getInt("time"), delay);
+            direction = MathHelper.clamp(nbt.getInt("ticksInDirection"), -DIRECTION_COOLDOWN, DIRECTION_COOLDOWN);
+            for (int i=0;i<delay;i++) { incoming[i] = savedAmount(nbt.getLong("in["+i+"]"), droplets, amount-pending); pending += incoming[i]; }
         }
-
-        /** @return The maximum amount of fluid that can be extracted out of this pipe this tick. */
-        int getMaxDrained() {
-            return Math.min(amount - incomingTotalCache, fluidTransferInfo.transferPerTick);
-        }
-
-        /** @return The fluid filled */
-        int fill(int maxFill, boolean doFill) {
-            int amountToFill = Math.min(getMaxFilled(), maxFill);
-            if (amountToFill <= 0) {
-                return 0;
-            }
-            if (doFill) {
-                incoming[currentTime] += amountToFill;
-                incomingTotalCache += amountToFill;
-                amount += amountToFill;
-            }
-            return amountToFill;
-        }
-
-        public int fillInternal(int maxFill, boolean doFill) {
-            int amountToFill = Math.min(capacity - amount, maxFill);
-            if (amountToFill <= 0) {
-                return 0;
-            }
-            if (doFill) {
-                incoming[currentTime] += amountToFill;
-                incomingTotalCache += amountToFill;
-                amount += amountToFill;
-            }
-            return amountToFill;
-        }
-
-        /** @param maxDrain
-         * @param doDrain
-         * @return The amount drained */
-        int drainInternal(int maxDrain, boolean doDrain) {
-            maxDrain = Math.min(maxDrain, getMaxDrained());
-            if (maxDrain <= 0) {
-                return 0;
-            } else {
-                if (doDrain) {
-                    amount -= maxDrain;
-                }
-                return maxDrain;
-            }
-        }
-
-        void advanceForMovement() {
-            incomingTotalCache -= incoming[currentTime];
-            incoming[currentTime] = 0;
-        }
-
-        void setTime(int current) {
-            currentTime = current;
-        }
-
-        Dir getCurrentDirection() {
-            Dir dir = ticksInDirection == 0 ? Dir.NONE : ticksInDirection < 0 ? Dir.IN : Dir.OUT;
-            return dir;
-        }
-
-        /** @return True if this still contains fluid, false if not. */
-        boolean tickClient() {
+        void tickClient() {
             clientAmountLast = clientAmountThis;
-
-            if (target != clientAmountThis) {
-                int delta = target - clientAmountThis;
-                long msgDelta = lastMessage - lastMessageMinus1;
-                msgDelta = MathUtil.clamp((int) msgDelta, 1, 60);
-                if (Math.abs(delta) < msgDelta) {
-                    clientAmountThis += delta;
-                } else {
-                    clientAmountThis += delta / (int) msgDelta;
-                }
-            }
-
-            if (offsetThis == null || (clientAmountThis == 0 && clientAmountLast == 0)) {
-                offsetThis = Vec3d.ZERO;
-            }
-            offsetLast = offsetThis;
-
-            if (part.face == null) {
-                Vec3d dir = Vec3d.ZERO;
-                // Firstly find all the outgoing faces
-                for (EnumPipePart p : EnumPipePart.FACES) {
-                    Section s = sections.get(p);
-                    if (s.ticksInDirection > 0) {
-                        dir = dir.add(new Vec3d(p.face.getDirectionVec()));
-                    }
-                }
-                // If that failed then find all of the incoming faces
-                for (EnumPipePart p : EnumPipePart.FACES) {
-                    Section s = sections.get(p);
-                    if (s.ticksInDirection < 0) {
-                        dir = dir.add(new Vec3d(p.face.getDirectionVec()).scale(-1));
-                    }
-                }
-                dir = new Vec3d(Math.signum(dir.x), Math.signum(dir.y), Math.signum(dir.z));
-                offsetThis = offsetThis.add(dir.scale(-FLOW_MULTIPLIER));
-            } else {
-                double mult = Math.signum(ticksInDirection);
-                offsetThis = VecUtil.offset(offsetLast, part.face, -FLOW_MULTIPLIER * (mult));
-            }
-
-            double dx = offsetThis.x >= 0.5 ? -1 : offsetThis.x <= 0.5 ? 1 : 0;
-            double dy = offsetThis.y >= 0.5 ? -1 : offsetThis.y <= 0.5 ? 1 : 0;
-            double dz = offsetThis.z >= 0.5 ? -1 : offsetThis.z <= 0.5 ? 1 : 0;
-            if (dx != 0 || dy != 0 || dz != 0) {
-                offsetThis = offsetThis.addVector(dx, dy, dz);
-                offsetLast = offsetLast.addVector(dx, dy, dz);
-            }
-            return clientAmountThis > 0 | clientAmountLast > 0;
-        }
-
-        // IFluidHandler
-
-        @Override
-        @Deprecated
-        public FluidStack drain(FluidStack resource, boolean doDrain) {
-            return null;
-        }
-
-        /** @deprecated USE {@link #drainInternal(int, boolean)} rather than this! */
-        @Override
-        @Deprecated
-        public FluidStack drain(int maxDrain, boolean doDrain) {
-            return null;
-        }
-
-        @Override
-        public IFluidTankProperties[] getTankProperties() {
-            return new IFluidTankProperties[0];
-        }
-
-        @Override
-        public int fill(FluidStack resource, boolean doFill) {
-            if (!getCurrentDirection().canInput() || !pipe.isConnected(part.face) || resource == null) {
-                return 0;
-            }
-            resource = resource.copy();
-            PipeEventFluid.TryInsert tryInsert = new PipeEventFluid.TryInsert(
-                pipe.getHolder(), PipeFlowFluids.this, part.face, resource
-            );
-            pipe.getHolder().fireEvent(tryInsert);
-            if (tryInsert.isCanceled()) {
-                return 0;
-            }
-
-            if (currentFluid == null || currentFluid.isFluidEqual(resource)) {
-                if (doFill) {
-                    if (currentFluid == null) {
-                        setFluid(resource.copy());
-                    }
-                }
-                int filled = fill(resource.amount, doFill);
-                if (filled > 0 && doFill) {
-                    ticksInDirection = COOLDOWN_INPUT;
-                }
-                return filled;
-            }
-            return 0;
+            long span = Math.max(1, Math.min(60, lastMessage-lastMessageMinus1));
+            int delta = target-clientAmountThis;
+            clientAmountThis += Math.abs(delta) < span ? delta : delta/(int)span;
+            offsetLast = offset;
+            Vec3d movement = Vec3d.ZERO;
+            if (part.face != null) movement = Vec3d.of(part.face.getVector()).multiply(Integer.signum(direction));
+            else for (var face : EnumPipePart.FACES) movement = movement.add(Vec3d.of(face.face.getVector()).multiply(Integer.signum(sections.get(face).direction)));
+            offset = offset.add(movement.multiply(-FLOW_MULTIPLIER));
+            double dx = offset.x >= 0.5 ? -1 : offset.x <= -0.5 ? 1 : 0;
+            double dy = offset.y >= 0.5 ? -1 : offset.y <= -0.5 ? 1 : 0;
+            double dz = offset.z >= 0.5 ? -1 : offset.z <= -0.5 ? 1 : 0;
+            offset = offset.add(dx,dy,dz); offsetLast = offsetLast.add(dx,dy,dz);
         }
     }
 
-    /** Enum used for the current direction that a fluid is flowing. */
-    enum Dir {
-        IN(-1),
-        NONE(0),
-        OUT(1);
-
-        final byte nbtValue;
-
-        private Dir(int nbtValue) {
-            this.nbtValue = (byte) nbtValue;
-        }
-
-        public boolean isInput() {
-            return this == IN;
-        }
-
-        public boolean canInput() {
-            return this != OUT;
-        }
-
-        public boolean isOutput() {
-            return this == OUT;
-        }
-
-        public boolean canOutput() {
-            return this != IN;
-        }
-
-        public static Dir get(int dir) {
-            if (dir == 0) {
-                return Dir.NONE;
-            } else if (dir < 0) {
-                return IN;
-            } else {
-                return OUT;
-            }
-        }
+    private static int savedAmount(long amount, boolean droplets, int maximum) {
+        if (amount <= 0) return 0;
+        return (int) Math.min(maximum, Math.min(amount, maximum) * (droplets ? 1L : 81L));
     }
 }

@@ -2,166 +2,75 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
-
 package buildcraft.transport.client.render;
 
-import java.util.Arrays;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
 
-import org.lwjgl.opengl.GL11;
-
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.BufferBuilder;
-import net.minecraft.client.renderer.GlStateManager;
-import net.minecraft.client.renderer.GlStateManager.DestFactor;
-import net.minecraft.client.renderer.GlStateManager.SourceFactor;
-import net.minecraft.client.renderer.RenderHelper;
-import net.minecraft.client.renderer.texture.TextureMap;
-import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
-import net.minecraft.profiler.Profiler;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.EnumFacing.Axis;
-import net.minecraft.util.math.Vec3d;
-
-import net.minecraftforge.fluids.FluidStack;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
+import net.minecraft.client.render.VertexConsumerProvider;
+import net.minecraft.client.util.math.MatrixStack;
 
 import buildcraft.api.core.EnumPipePart;
-import buildcraft.api.transport.pipe.IPipeFlowRenderer;
-import buildcraft.api.transport.pipe.IPipeHolder;
-
 import buildcraft.lib.client.render.fluid.FluidRenderer;
+import buildcraft.lib.client.render.fluid.FluidRenderer.TankSize;
 import buildcraft.lib.client.render.fluid.FluidSpriteType;
-import buildcraft.lib.misc.RenderUtil;
-import buildcraft.lib.misc.RenderUtil.AutoTessellator;
-import buildcraft.lib.misc.VecUtil;
+import buildcraft.lib.compat.FluidStackBC;
+import net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant;
+import net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariantAttributes;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
 
-import buildcraft.transport.pipe.Pipe;
 import buildcraft.transport.pipe.flow.PipeFlowFluids;
 
-@SideOnly(Side.CLIENT)
-public enum PipeFlowRendererFluids implements IPipeFlowRenderer<PipeFlowFluids> {
-    INSTANCE;
+@Environment(EnvType.CLIENT)
+public final class PipeFlowRendererFluids {
+    private PipeFlowRendererFluids() {}
+    public static void render(PipeFlowFluids flow, MatrixStack matrices, VertexConsumerProvider consumers,
+            int light, float partialTicks) {
+        var fluid = flow.getFluidStackForRender();
+        if (fluid == null || fluid.isBlank()) return;
+        double[] lengths = new double[6];
+        for (var side : Direction.values()) lengths[side.ordinal()] = ((buildcraft.transport.pipe.Pipe)flow.pipe).getConnectedDist(side);
+        renderSections(fluid, flow.getAmountsForRender(partialTicks), lengths, flow.capacity, matrices, consumers, light);
+    }
 
-    @Override
-    public void render(PipeFlowFluids flow, double x, double y, double z, float partialTicks, BufferBuilder vb) {
-        FluidStack forRender = flow.getFluidStackForRender();
-        if (forRender == null) {
-            return;
+    /** Shares the actual renderer with GPU geometry tests; amounts/capacity use the same unit. */
+    public static void renderSections(FluidVariant fluid, double[] amounts, double[] lengths, long capacity,
+            MatrixStack matrices, VertexConsumerProvider consumers, int light) {
+        if (fluid == null || fluid.isBlank() || capacity <= 0) return;
+        boolean gas = FluidVariantAttributes.isLighterThanAir(fluid), horizontal = false;
+        boolean vertical = lengths[(gas ? Direction.DOWN : Direction.UP).ordinal()] > 0;
+        int emission = fluid.getFluid().getDefaultState().getBlockState().getLuminance();
+        int brightness = light & 0xffff0000 | Math.max(light & 0xffff, emission * 16);
+        var stack = FluidStackBC.of(fluid,1);
+        for (var side : Direction.values()) {
+            double amount = amounts[side.ordinal()], length = lengths[side.ordinal()];
+            if (length <= 0 || amount <= 0) continue;
+            double fraction = Math.max(0, Math.min(1, amount / capacity));
+            var center = new Vec3d(0.5,0.5,0.5).add(Vec3d.of(side.getVector()).multiply(0.245+length/2));
+            double axial = 0.005+length/2, width = side.getAxis()==Direction.Axis.Y ? 0.24*Math.sqrt(fraction) : 0.24;
+            var radius = new Vec3d(side.getAxis()==Direction.Axis.X ? axial : width,
+                side.getAxis()==Direction.Axis.Y ? axial : width, side.getAxis()==Direction.Axis.Z ? axial : width);
+            var bounds = new TankSize(center.subtract(radius),center.add(radius));
+            if (side.getAxis()!=Direction.Axis.Y) { horizontal=true; bounds=FluidRenderer.filledSize(bounds,(long)amount,capacity,gas); }
+            FluidRenderer.renderFluid(FluidSpriteType.FLOWING,stack,1,1,bounds,matrices,consumers,brightness);
         }
-
-        Profiler prof = Minecraft.getMinecraft().mcProfiler;
-        prof.startSection("calc");
-
-        boolean[] sides = new boolean[6];
-        Arrays.fill(sides, true);
-
-        double[] amounts = flow.getAmountsForRender(partialTicks);
-        Vec3d[] offsets = flow.getOffsetsForRender(partialTicks);
-
-        int blocklight = forRender.getFluid().getLuminosity(forRender);
-        IPipeHolder holder = flow.pipe.getHolder();
-        int combinedLight = holder.getPipeWorld().getCombinedLight(holder.getPipePos(), blocklight);
-
-        FluidRenderer.vertex.lighti(combinedLight);
-
-        try (AutoTessellator tess = RenderUtil.getThreadLocalUnusedTessellator()) {
-            BufferBuilder fluidBuffer = tess.tessellator.getBuffer();
-            fluidBuffer.begin(GL11.GL_QUADS, DefaultVertexFormats.BLOCK);
-            fluidBuffer.setTranslation(x, y, z);
-
-            boolean gas = forRender.getFluid().isGaseous(forRender);
-            boolean horizontal = false;
-            boolean vertical = flow.pipe.isConnected(gas ? EnumFacing.DOWN : EnumFacing.UP);
-
-            prof.endStartSection("build");
-            for (EnumFacing face : EnumFacing.VALUES) {
-                double size = ((Pipe) flow.pipe).getConnectedDist(face);
-                double amount = amounts[face.getIndex()];
-                if (face.getAxis() != Axis.Y) {
-                    horizontal |= flow.pipe.isConnected(face) && amount > 0;
-                }
-
-                Vec3d center = VecUtil.offset(new Vec3d(0.5, 0.5, 0.5), face, 0.245 + size / 2);
-                Vec3d radius = new Vec3d(0.24, 0.24, 0.24);
-                radius = VecUtil.replaceValue(radius, face.getAxis(), 0.005 + size / 2);
-
-                if (face.getAxis() == Axis.Y) {
-                    double perc = amount / flow.capacity;
-                    perc = Math.sqrt(perc);
-                    radius = new Vec3d(perc * 0.24, radius.y, perc * 0.24);
-                }
-
-                Vec3d offset = offsets[face.getIndex()];
-                if (offset == null) offset = Vec3d.ZERO;
-                center = center.add(offset);
-                fluidBuffer.setTranslation(x - offset.x, y - offset.y, z - offset.z);
-
-                Vec3d min = center.subtract(radius);
-                Vec3d max = center.add(radius);
-
-                if (face.getAxis() == Axis.Y) {
-                    FluidRenderer.renderFluid(FluidSpriteType.FROZEN, forRender, 1, 1, min, max, fluidBuffer, sides);
-                } else {
-                    FluidRenderer.renderFluid(FluidSpriteType.FROZEN, forRender, amount, flow.capacity, min, max,
-                        fluidBuffer, sides);
-                }
-            }
-
-            double amount = amounts[EnumPipePart.CENTER.getIndex()];
-
-            double horizPos = 0.26;
-
-            Vec3d offset = offsets[EnumPipePart.CENTER.getIndex()];
-            if (offset == null) offset = Vec3d.ZERO;
-            fluidBuffer.setTranslation(x - offset.x, y - offset.y, z - offset.z);
-
-            if (horizontal | !vertical) {
-                Vec3d min = new Vec3d(0.26, 0.26, 0.26);
-                Vec3d max = new Vec3d(0.74, 0.74, 0.74);
-
-                min = min.add(offset);
-                max = max.add(offset);
-
-                FluidRenderer.renderFluid(FluidSpriteType.FROZEN, forRender, amount, flow.capacity, min, max,
-                    fluidBuffer, sides);
-                horizPos += (max.y - min.y) * amount / flow.capacity;
-            }
-
-            if (vertical && horizPos < 0.74) {
-                double perc = amount / flow.capacity;
-                perc = Math.sqrt(perc);
-                double minXZ = 0.5 - 0.24 * perc;
-                double maxXZ = 0.5 + 0.24 * perc;
-
-                double yMin = gas ? 0.26 : horizPos;
-                double yMax = gas ? 1 - horizPos : 0.74;
-
-                Vec3d min = new Vec3d(minXZ, yMin, minXZ);
-                Vec3d max = new Vec3d(maxXZ, yMax, maxXZ);
-                min = min.add(offset);
-                max = max.add(offset);
-
-                FluidRenderer.renderFluid(FluidSpriteType.FROZEN, forRender, 1, 1, min, max, fluidBuffer, sides);
-            }
-
-            // gl state setup
-            RenderHelper.disableStandardItemLighting();
-            Minecraft.getMinecraft().getTextureManager().bindTexture(TextureMap.LOCATION_BLOCKS_TEXTURE);
-            GlStateManager.enableBlend();
-            GlStateManager.blendFunc(SourceFactor.SRC_ALPHA, DestFactor.ONE_MINUS_SRC_ALPHA);
-            GlStateManager.enableCull();
-
-            prof.endStartSection("draw");
-            fluidBuffer.setTranslation(0, 0, 0);
-            tess.tessellator.draw();
+        double amount = amounts[EnumPipePart.CENTER.getIndex()];
+        if (amount <= 0) return;
+        double fraction = Math.max(0,Math.min(1,amount/capacity)), horizontalTop = 0.26;
+        if (horizontal || !vertical) {
+            var bounds = FluidRenderer.filledSize(new TankSize(new Vec3d(0.26,0.26,0.26),new Vec3d(0.74,0.74,0.74)),(long)amount,capacity,gas);
+            FluidRenderer.renderFluid(FluidSpriteType.FLOWING,stack,1,1,bounds,matrices,consumers,brightness);
+            horizontalTop += 0.48*fraction;
         }
-
-        RenderHelper.enableStandardItemLighting();
-
-        FluidRenderer.vertex.lighti(0xF, 0xF);
-        prof.endSection();
-
+        if (vertical && horizontalTop < 0.74) {
+            double radius = 0.24*Math.sqrt(fraction);
+            var bounds = new TankSize(new Vec3d(0.5-radius,gas ? 0.26 : horizontalTop,0.5-radius),
+                new Vec3d(0.5+radius,gas ? 1-horizontalTop : 0.74,0.5+radius));
+            FluidRenderer.renderFluid(FluidSpriteType.FLOWING,stack,1,1,bounds,matrices,consumers,brightness);
+        }
     }
 }

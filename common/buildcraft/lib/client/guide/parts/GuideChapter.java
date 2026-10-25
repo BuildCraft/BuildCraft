@@ -52,22 +52,8 @@ public abstract class GuideChapter extends GuidePart {
 
     public GuideChapter(GuiGuide gui, int level, String text) {
         super(gui);
-        ISimpleDrawable icon = (x, y) -> {
-            GuiGuide.BOX_EMPTY.drawAt(x, y);
-            RenderUtil.setGLColorFromInt(getColour());
-            GuiGuide.BOX_CHAPTER.drawAt(x, y);
-            RenderUtil.setGLColorFromInt(-1);
-        };
-        ISimpleDrawable selected = (x, y) -> {
-            GuiGuide.BOX_SELECTED_EMPTY.drawAt(x, y);
-            RenderUtil.setGLColorFromInt(getColour());
-            GuiGuide.BOX_SELECTED_CHAPTER.drawAt(x, y);
-            RenderUtil.setGLColorFromInt(-1);
-        };
         this.level = Math.max(0, level);
-        icon = null;
-        selected = null;
-        this.chapter = new PageLine(icon, selected, this.level + 1, text, false);
+        this.chapter = new PageLine(null, null, this.level + 1, text, false);
     }
 
     private int getColour() {
@@ -122,7 +108,7 @@ public abstract class GuideChapter extends GuidePart {
         index /= 2;
         if (n.page / 2 < index) {
             lastDrawn = EnumGuiSide.LEFT;
-        } else if (index == current.page / 2 || index == current.page / 2) {
+        } else if (index == current.page / 2) {
             lastDrawn = FOLLOW_SIDE ? null : EnumGuiSide.LEFT;
         }
         if (lastDrawn != null && parent != null) {
@@ -346,6 +332,8 @@ public abstract class GuideChapter extends GuidePart {
     }
 
     protected abstract boolean onClick();
+
+    public final boolean navigate() { return onClick(); }
 
     @Override
     public void updateScreen() {

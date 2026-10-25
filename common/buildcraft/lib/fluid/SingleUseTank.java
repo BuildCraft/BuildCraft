@@ -1,88 +1,36 @@
-/*
- * Copyright (c) 2016 SpaceToad and the BuildCraft team
- * 
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
- */
+/* Copyright (c) 2016 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.lib.fluid;
 
-import javax.annotation.Nonnull;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.fluid.Fluid;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.nbt.NbtElement;
+import net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant;
+import buildcraft.lib.compat.FluidRegistryBC;
+import buildcraft.lib.compat.FluidStackBC;
 
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.tileentity.TileEntity;
-
-import net.minecraftforge.common.util.Constants;
-import net.minecraftforge.fluids.Fluid;
-import net.minecraftforge.fluids.FluidRegistry;
-import net.minecraftforge.fluids.FluidStack;
-
+/** The first successful insertion locks the variant, including after the tank empties. */
 public class SingleUseTank extends Tank {
-
-    private static final String NBT_ACCEPTED_FLUID = "acceptedFluid";
-
-    private FluidStack acceptedFluid;
-
-    public SingleUseTank(@Nonnull String name, int capacity, TileEntity tile) {
+    public SingleUseTank(String name, int capacity, BlockEntity tile) {
         super(name, capacity, tile);
+        storage.setLockFirst(true);
     }
-
-    @Override
-    public int fill(FluidStack resource, boolean doFill) {
-        if (resource == null) {
-            return 0;
-        }
-
-        if (doFill && acceptedFluid == null) {
-            acceptedFluid = resource.copy();
-            acceptedFluid.amount = 1;
-        }
-
-        if (acceptedFluid == null || acceptedFluid.isFluidEqual(resource)) {
-            return super.fill(resource, doFill);
-        }
-
-        return 0;
-    }
-
-    public void reset() {
-        acceptedFluid = null;
-    }
-
+    public void reset() { storage.setAcceptedVariant(FluidVariant.blank()); }
     public void setAcceptedFluid(Fluid fluid) {
-        if (fluid == null) {
-            this.acceptedFluid = null;
+        storage.setAcceptedVariant(fluid == null ? FluidVariant.blank() : FluidVariant.of(fluid));
+    }
+    public void setAcceptedFluid(FluidStackBC fluid) {
+        storage.setAcceptedVariant(fluid == null ? FluidVariant.blank() : fluid.getFluidVariant());
+    }
+    public FluidStackBC getAcceptedFluid() {
+        return storage.getAcceptedVariant().isBlank() ? null : FluidStackBC.ofMilliBuckets(storage.getAcceptedVariant(), 1);
+    }
+    @Override protected void readTankFromNBT(NbtCompound nbt) {
+        if (nbt.contains("storageVersion") || !nbt.contains("acceptedFluid")) return;
+        if (nbt.contains("acceptedFluid", NbtElement.STRING_TYPE)) {
+            setAcceptedFluid(FluidRegistryBC.getFluid(nbt.getString("acceptedFluid")));
         } else {
-            this.acceptedFluid = new FluidStack(fluid, 1);
-        }
-    }
-
-    public void setAcceptedFluid(FluidStack fluid) {
-        if (fluid == null) {
-            this.acceptedFluid = null;
-        } else {
-            this.acceptedFluid = new FluidStack(fluid, 1);
-        }
-    }
-
-    public FluidStack getAcceptedFluid() {
-        return acceptedFluid;
-    }
-
-    @Override
-    public void writeTankToNBT(NBTTagCompound nbt) {
-        super.writeTankToNBT(nbt);
-        if (acceptedFluid != null) {
-            nbt.setTag(NBT_ACCEPTED_FLUID, acceptedFluid.writeToNBT(new NBTTagCompound()));
-        }
-    }
-
-    @Override
-    public void readTankFromNBT(NBTTagCompound nbt) {
-        super.readTankFromNBT(nbt);
-        if (nbt.hasKey(NBT_ACCEPTED_FLUID, Constants.NBT.TAG_STRING)) {
-            setAcceptedFluid(FluidRegistry.getFluid(nbt.getString(NBT_ACCEPTED_FLUID)));
-        } else {
-            acceptedFluid = FluidStack.loadFluidStackFromNBT(nbt.getCompoundTag(NBT_ACCEPTED_FLUID));
+            setAcceptedFluid(FluidStackBC.fromNbt(nbt.getCompound("acceptedFluid")));
         }
     }
 }

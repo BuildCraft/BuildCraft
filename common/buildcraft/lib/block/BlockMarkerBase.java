@@ -1,145 +1,65 @@
 /* Copyright (c) 2016 SpaceToad and the BuildCraft team
- * 
+ *
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package buildcraft.lib.block;
 
-import java.util.EnumMap;
-import java.util.Map;
-
-import net.minecraft.block.Block;
-import net.minecraft.block.material.Material;
-import net.minecraft.block.properties.IProperty;
-import net.minecraft.block.state.BlockStateContainer;
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.entity.EntityLivingBase;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.BlockRenderLayer;
-import net.minecraft.util.EnumActionResult;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.EnumHand;
-import net.minecraft.util.math.AxisAlignedBB;
+import net.minecraft.block.AbstractBlock;
+import net.minecraft.block.BlockState;
+import net.minecraft.util.ActionResult;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.world.IBlockAccess;
+import net.minecraft.util.math.Direction;
 import net.minecraft.world.World;
 
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
 import buildcraft.api.blocks.ICustomRotationHandler;
-import buildcraft.api.properties.BuildCraftProperties;
 
-import buildcraft.lib.tile.TileMarker;
+public abstract class BlockMarkerBase extends BlockBCTile_Neptune implements IBlockWithFacing {
 
-public abstract class BlockMarkerBase extends BlockBCTile_Neptune implements ICustomRotationHandler {
-    private static final Map<EnumFacing, AxisAlignedBB> BOUNDING_BOXES = new EnumMap<>(EnumFacing.class);
-
-    static {
-        double halfWidth = 0.1;
-        double h = 0.65;
-        // Little variables to make reading a *bit* more sane
-        final double nw = 0.5 - halfWidth;
-        final double pw = 0.5 + halfWidth;
-        final double ih = 1 - h;
-        BOUNDING_BOXES.put(EnumFacing.DOWN, new AxisAlignedBB(nw, ih, nw, pw, 1, pw));
-        BOUNDING_BOXES.put(EnumFacing.UP, new AxisAlignedBB(nw, 0, nw, pw, h, pw));
-        BOUNDING_BOXES.put(EnumFacing.SOUTH, new AxisAlignedBB(nw, nw, 0, pw, pw, h));
-        BOUNDING_BOXES.put(EnumFacing.NORTH, new AxisAlignedBB(nw, nw, ih, pw, pw, 1));
-        BOUNDING_BOXES.put(EnumFacing.EAST, new AxisAlignedBB(0, nw, nw, h, pw, pw));
-        BOUNDING_BOXES.put(EnumFacing.WEST, new AxisAlignedBB(ih, nw, nw, 1, pw, pw));
+    public BlockMarkerBase(AbstractBlock.Settings settings, String id) {
+        super(settings, id);
+        setDefaultState(getDefaultState().with(BLOCK_FACING_6, Direction.UP));
     }
 
-    public BlockMarkerBase(Material material, String id) {
-        super(material, id);
-        setHardness(0.25f);
+    @Override public boolean canFaceVertically() { return true; }
 
-        IBlockState defaultState = getDefaultState();
-        defaultState = defaultState.withProperty(BuildCraftProperties.BLOCK_FACING_6, EnumFacing.UP);
-        defaultState = defaultState.withProperty(BuildCraftProperties.ACTIVE, false);
-        setDefaultState(defaultState);
+    @Override
+    public BlockState getPlacementState(net.minecraft.item.ItemPlacementContext context) {
+        BlockState state = getDefaultState().with(BLOCK_FACING_6, context.getSide());
+        return state.canPlaceAt(context.getWorld(), context.getBlockPos()) ? state : null;
     }
 
     @Override
-    protected BlockStateContainer createBlockState() {
-        return new BlockStateContainer(this, BuildCraftProperties.BLOCK_FACING_6, BuildCraftProperties.ACTIVE);
+    public boolean canPlaceAt(BlockState state, net.minecraft.world.WorldView world, BlockPos pos) {
+        Direction facing = state.get(BLOCK_FACING_6);
+        BlockPos support = pos.offset(facing.getOpposite());
+        return world.getBlockState(support).isSideSolidFullSquare(world, support, facing);
     }
 
     @Override
-    public int getMetaFromState(IBlockState state) {
-        return state.getValue(BuildCraftProperties.BLOCK_FACING_6).getIndex();
+    public BlockState getStateForNeighborUpdate(BlockState state, Direction direction, BlockState neighbor,
+            net.minecraft.world.WorldAccess world, BlockPos pos, BlockPos neighborPos) {
+        return !state.canPlaceAt(world, pos) ? net.minecraft.block.Blocks.AIR.getDefaultState()
+            : super.getStateForNeighborUpdate(state, direction, neighbor, world, pos, neighborPos);
     }
 
     @Override
-    public IBlockState getStateFromMeta(int meta) {
-        return getDefaultState().withProperty(BuildCraftProperties.BLOCK_FACING_6, EnumFacing.getFront(meta));
+    public net.minecraft.util.shape.VoxelShape getOutlineShape(BlockState state, net.minecraft.world.BlockView world,
+            BlockPos pos, net.minecraft.block.ShapeContext context) {
+        return switch (state.get(BLOCK_FACING_6)) {
+            case UP -> net.minecraft.block.Block.createCuboidShape(7, 0, 7, 9, 9, 9);
+            case DOWN -> net.minecraft.block.Block.createCuboidShape(7, 7, 7, 9, 16, 9);
+            case NORTH -> net.minecraft.block.Block.createCuboidShape(7, 7, 7, 9, 9, 16);
+            case SOUTH -> net.minecraft.block.Block.createCuboidShape(7, 7, 0, 9, 9, 9);
+            case WEST -> net.minecraft.block.Block.createCuboidShape(7, 7, 7, 16, 9, 9);
+            case EAST -> net.minecraft.block.Block.createCuboidShape(0, 7, 7, 9, 9, 9);
+        };
     }
 
     @Override
-    public IBlockState getActualState(IBlockState state, IBlockAccess world, BlockPos pos) {
-        TileEntity tile = world.getTileEntity(pos);
-        if (tile instanceof TileMarker) {
-            TileMarker<?> marker = (TileMarker<?>) tile;
-            state = state.withProperty(BuildCraftProperties.ACTIVE, marker.isActiveForRender());
-        }
-        return state;
-    }
-
-    @Override
-    @SideOnly(Side.CLIENT)
-    public BlockRenderLayer getBlockLayer() {
-        return BlockRenderLayer.CUTOUT;
-    }
-
-    @Override
-    public boolean isFullCube(IBlockState state) {
-        return false;
-    }
-
-    @Override
-    public boolean isOpaqueCube(IBlockState state) {
-        return false;
-    }
-
-    @Override
-    public AxisAlignedBB getCollisionBoundingBox(IBlockState state, IBlockAccess world, BlockPos pos) {
-        return null;
-    }
-
-    @Override
-    public AxisAlignedBB getBoundingBox(IBlockState state, IBlockAccess source, BlockPos pos) {
-        return BOUNDING_BOXES.get(state.getValue(BuildCraftProperties.BLOCK_FACING_6));
-    }
-    
-    @Override
-    public IBlockState getStateForPlacement(World world, BlockPos pos, EnumFacing facing, float hitX, float hitY, float hitZ, int meta, EntityLivingBase placer, EnumHand hand) {
-        IBlockState state = getDefaultState();
-        state = state.withProperty(BuildCraftProperties.BLOCK_FACING_6, facing);
-        return state;
-    }
-
-    @Override
-    public boolean canPlaceBlockOnSide(World world, BlockPos pos, EnumFacing side) {
-        return world.isSideSolid(pos.offset(side.getOpposite()), side);
-    }
-    
-    @Override
-    public void neighborChanged(IBlockState state, World world, BlockPos pos, Block blockIn, BlockPos fromPos) {
-        if (state.getBlock() != this) {
-            return;
-        }
-        EnumFacing sideOn = state.getValue(BuildCraftProperties.BLOCK_FACING_6);
-        if (!canPlaceBlockOnSide(world, pos, sideOn)) {
-            world.destroyBlock(pos, true);
-        }
-    }
-
-    @Override
-    public EnumActionResult attemptRotation(World world, BlockPos pos, IBlockState state, EnumFacing sideWrenched) {
-        if (state.getBlock() instanceof BlockMarkerBase) {// Just check to make sure we have the right block...
-            IProperty<EnumFacing> prop = BuildCraftProperties.BLOCK_FACING_6;
-            return VanillaRotationHandlers.rotateEnumFacing(world, pos, state, prop, VanillaRotationHandlers.ROTATE_FACING);
-        } else {
-            return EnumActionResult.PASS;
-        }
+    public ActionResult attemptRotation(World world, BlockPos pos, BlockState state, Direction sideWrenched) {
+        BlockState rotated = state.with(BLOCK_FACING_6, sideWrenched);
+        if (rotated.equals(state) || !rotated.canPlaceAt(world, pos)) return ActionResult.PASS;
+        if (!world.isClient) world.setBlockState(pos, rotated);
+        return ActionResult.SUCCESS;
     }
 }

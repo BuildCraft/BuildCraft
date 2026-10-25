@@ -2,13 +2,13 @@ package buildcraft.lib.compat;
 
 import javax.annotation.Nullable;
 
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.init.Blocks;
-import net.minecraft.tileentity.TileEntity;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
+import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
-import net.minecraft.world.chunk.Chunk;
-import net.minecraft.world.chunk.Chunk.EnumCreateEntityType;
+import net.minecraft.world.chunk.WorldChunk;
+import net.minecraft.world.chunk.WorldChunk.CreationType;
 
 import buildcraft.lib.misc.ChunkUtil;
 
@@ -24,30 +24,30 @@ public enum DefaultBlockAccessor implements ISoftBlockAccessor {
 
     @Override
     @Nullable
-    public TileEntity getTile(World world, BlockPos pos, boolean force) {
+    public BlockEntity getTile(World world, BlockPos pos, boolean force) {
         if (direct | force) {
-            if (force || world.isBlockLoaded(pos)) {
-                return world.getTileEntity(pos);
+            if (force || world.isChunkLoaded(pos.getX() >> 4, pos.getZ() >> 4)) {
+                return world.getBlockEntity(pos);
             }
             return null;
         } else {
-            Chunk chunk = ChunkUtil.getChunk(world, pos, force);
+            WorldChunk chunk = ChunkUtil.getChunk(world, pos, force);
             if (chunk == null) {
                 return null;
             }
-            return chunk.getTileEntity(pos, force ? EnumCreateEntityType.IMMEDIATE : EnumCreateEntityType.CHECK);
+            return chunk.getBlockEntity(pos, force ? CreationType.IMMEDIATE : CreationType.CHECK);
         }
     }
 
     @Override
-    public IBlockState getState(World world, BlockPos pos, boolean force) {
+    public BlockState getState(World world, BlockPos pos, boolean force) {
         if (direct | force) {
-            if (force || world.isBlockLoaded(pos)) {
+            if (force || world.isChunkLoaded(pos.getX() >> 4, pos.getZ() >> 4)) {
                 return world.getBlockState(pos);
             }
             return Blocks.AIR.getDefaultState();
         } else {
-            Chunk chunk = ChunkUtil.getChunk(world, pos, force);
+            WorldChunk chunk = ChunkUtil.getChunk(world, pos, force);
             if (chunk == null) {
                 return Blocks.AIR.getDefaultState();
             }

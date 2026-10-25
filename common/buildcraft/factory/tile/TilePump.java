@@ -1,472 +1,319 @@
 /*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ * Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0
+ * Native Fabric pump. Remake by FelixMantra.
  */
-
 package buildcraft.factory.tile;
 
 import java.io.IOException;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.Deque;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.TimeUnit;
-
-import javax.annotation.Nullable;
-
-import com.google.common.base.Stopwatch;
-
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.profiler.Profiler;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.EnumFacing.Axis;
-import net.minecraft.util.ResourceLocation;
-import net.minecraft.util.math.BlockPos;
-
-import net.minecraftforge.fluids.Fluid;
-import net.minecraftforge.fluids.FluidRegistry;
-import net.minecraftforge.fluids.FluidStack;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
-import net.minecraftforge.fml.relauncher.Side;
-
-import buildcraft.api.BCModules;
-import buildcraft.api.core.BCDebugging;
-import buildcraft.api.core.BCLog;
-import buildcraft.api.core.EnumPipePart;
-import buildcraft.api.core.SafeTimeTracker;
-import buildcraft.api.mj.IMjReceiver;
-import buildcraft.api.mj.MjAPI;
-
-import buildcraft.lib.fluid.Tank;
-import buildcraft.lib.misc.AdvancementUtil;
-import buildcraft.lib.misc.BlockUtil;
-import buildcraft.lib.misc.CapUtil;
-import buildcraft.lib.misc.FluidUtilBC;
-import buildcraft.lib.misc.NBTUtilBC;
-import buildcraft.lib.misc.ProfilerUtil;
-import buildcraft.lib.misc.ProfilerUtil.ProfilerEntry;
-import buildcraft.lib.misc.VecUtil;
-import buildcraft.lib.mj.MjRedstoneBatteryReceiver;
-import buildcraft.lib.net.PacketBufferBC;
-
-import buildcraft.core.BCCoreBlocks;
+import java.util.Objects;
+import it.unimi.dsi.fastutil.longs.*;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+import net.fabricmc.fabric.api.transfer.v1.context.ContainerItemContext;
+import net.fabricmc.fabric.api.transfer.v1.fluid.*;
+import net.fabricmc.fabric.api.transfer.v1.storage.*;
+import net.fabricmc.fabric.api.transfer.v1.transaction.Transaction;
+import net.minecraft.block.*;
+import net.minecraft.block.entity.BlockEntityType;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.fluid.*;
+import net.minecraft.item.*;
+import net.minecraft.nbt.*;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.*;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.*;
+import net.minecraft.util.shape.VoxelShapes;
+import net.minecraft.world.GameRules;
+import buildcraft.api.mj.*;
 import buildcraft.core.BCCoreConfig;
 import buildcraft.core.tile.ITileOilSpring;
-import buildcraft.energy.BCEnergyFluids;
-import buildcraft.factory.BCFactoryBlocks;
+import buildcraft.lib.fluid.*;
+import buildcraft.lib.misc.FakePlayerProvider;
+import buildcraft.lib.misc.AdvancementUtil;
+import buildcraft.lib.mj.MjBatteryReceiver;
+import buildcraft.lib.net.PacketBufferBC;
 
+/** Searches connected sources incrementally and pays exactly 10 MJ per successfully collected bucket. */
 public class TilePump extends TileMiner {
-    public static final boolean DEBUG_PUMP = BCDebugging.shouldDebugComplex("factory.pump");
+    private static final long COST=10*MjAPI.MJ;
+    private static final int SEARCH_BUDGET=2048;
+    private final Tank tank;
+    private final Storage<FluidVariant> output;
+    private final Long2LongOpenHashMap parents=new Long2LongOpenHashMap();
+    private final LongArrayFIFOQueue frontier=new LongArrayFIFOQueue();
+    private final LongArrayList sources=new LongArrayList();
+    private BlockPos connection, oilSpringPos;
+    private FluidVariant fluid=FluidVariant.blank(), paidFluid=FluidVariant.blank();
+    private FluidVariant clientFluid=FluidVariant.blank();
+    private long clientAmount;
+    private boolean initialized, searching, contentsDirty;
+    private int retryTicks, lastRadius=-1, lastDepth=-1;
 
-    private static final EnumFacing[] SEARCH_NORMAL = new EnumFacing[] { //
-        EnumFacing.UP, EnumFacing.NORTH, EnumFacing.SOUTH, //
-        EnumFacing.WEST, EnumFacing.EAST //
-    };
+    public TilePump(BlockEntityType<?> type,BlockPos pos,BlockState state) {
+        super(type,pos,state);
+        tank=tankManager.add(new Tank("tank",16000,this) {
+            @Override protected void onContentsChanged() {
+                super.onContentsChanged();contentsDirty=true;
+            }
+        });
+        output=new FluidStorageAccess(tank,false,true);
+    }
 
-    private static final EnumFacing[] SEARCH_GASEOUS = new EnumFacing[] { //
-        EnumFacing.DOWN, EnumFacing.NORTH, EnumFacing.SOUTH, //
-        EnumFacing.WEST, EnumFacing.EAST //
-    };
+    public long getFluidAmount() { return world!=null && world.isClient?clientAmount:tank.getStorage().getAmount(); }
+    public FluidVariant getFluidVariant() { return world!=null && world.isClient?clientFluid:tank.getStorage().getResource(); }
+    @Override public Storage<FluidVariant> getFluidStorage(Direction side) { return output; }
+    @Override protected long getBatteryCapacity() { return 50*MjAPI.MJ; }
+    @Override public boolean isComplete() {
+        return world!=null && world.isClient?isComplete:initialized && !searching && currentPos==null;
+    }
+    @Override protected BlockPos getTargetPos() {
+        return searching || currentPos!=null?connection:null;
+    }
 
-    static final class FluidPath {
-        public final BlockPos thisPos;
-
-        @Nullable
-        public final FluidPath parent;
-
-        public FluidPath(BlockPos thisPos, FluidPath parent) {
-            this.thisPos = thisPos;
-            this.parent = parent;
+    @Override public void tick() {
+        super.tick();
+        if (!isStorageAvailable() || world.isClient) return;
+        // Moving buffered fluid does not spend MJ and remains possible while redstone pauses collection.
+        for (Direction side:Direction.values()) {
+            if (tank.isEmpty()) break;
+            BlockPos neighbor=pos.offset(side);
+            if (!world.isChunkLoaded(neighbor)) continue;
+            Storage<FluidVariant> destination=FluidStorage.SIDED.find(world,neighbor,side.getOpposite());
+            if (destination!=null) StorageUtil.move(output,destination,variant->true,FluidConstants.BUCKET,null);
         }
-
-        public FluidPath and(BlockPos pos) {
-            return new FluidPath(pos, this);
-        }
+        if (contentsDirty) {contentsDirty=false;sendNetworkUpdate(NET_LED_STATUS);}
     }
 
-    private static final ResourceLocation ADVANCEMENT_DRAIN_ANY
-        = new ResourceLocation("buildcraftfactory:draining_the_world");
-
-    private static final ResourceLocation ADVANCEMENT_DRAIN_OIL
-        = new ResourceLocation("buildcraftfactory:oil_platform");
-
-    private final Tank tank = new Tank("tank", 16 * Fluid.BUCKET_VOLUME, this);
-    private boolean queueBuilt = false;
-    private final Map<BlockPos, FluidPath> paths = new HashMap<>();
-    private BlockPos fluidConnection;
-    private final Deque<BlockPos> queue = new ArrayDeque<>();
-    private boolean isInfiniteWaterSource;
-    private final SafeTimeTracker rebuildDelay = new SafeTimeTracker(30);
-
-    /** The position just below the bottom of the pump tube. */
-    private BlockPos targetPos;
-
-    @Nullable
-    private BlockPos oilSpringPos;
-
-    public TilePump() {
-        tank.setCanFill(false);
-        tankManager.add(tank);
-        caps.addCapabilityInstance(CapUtil.CAP_FLUIDS, tank, EnumPipePart.VALUES);
+    private int radius() { return Math.max(1,Math.min(128,BCCoreConfig.pumpMaxDistance)); }
+    private boolean loaded(BlockPos cell) {
+        return world.isInBuildLimit(cell) && world.getWorldBorder().contains(cell) && world.isChunkLoaded(cell);
+    }
+    private boolean matches(BlockPos cell) {
+        return loaded(cell) && !fluid.isBlank() && fluid.getFluid().matchesType(world.getFluidState(cell).getFluid());
+    }
+    private boolean source(BlockPos cell) {
+        return matches(cell) && world.getFluidState(cell).isStill()
+            && world.getBlockState(cell).getBlock() instanceof FluidDrainable;
+    }
+    private boolean connected(BlockPos from,BlockPos to,Direction direction) {
+        return !VoxelShapes.adjacentSidesCoverSquare(world.getBlockState(from).getCollisionShape(world,from),
+            world.getBlockState(to).getCollisionShape(world,to),direction);
     }
 
-    @Override
-    protected IMjReceiver createMjReceiver() {
-        return new MjRedstoneBatteryReceiver(battery);
-    }
-
-    private void buildQueue() {
-        queue.clear();
-        paths.clear();
-        Fluid queueFluid = null;
-        isInfiniteWaterSource = false;
-        Set<BlockPos> checked = new HashSet<>();
-        List<BlockPos> nextPosesToCheck = new ArrayList<>();
-        for (targetPos = pos.down(); !world.isOutsideBuildHeight(targetPos); targetPos = targetPos.down()) {
-            if (pos.getY() - targetPos.getY() > BCCoreConfig.miningMaxDepth) {
+    private void startSearch() {
+        parents.clear();frontier.clear();sources.clear();
+        searching=false;initialized=true;connection=null;fluid=FluidVariant.blank();
+        lastRadius=radius();lastDepth=miningDepth();
+        for (int depth=1;depth<=lastDepth;depth++) {
+            BlockPos cell=pos.down(depth);
+            if (!loaded(cell)) break;
+            BlockState state=world.getBlockState(cell);
+            FluidState liquid=state.getFluidState();
+            if (!liquid.isEmpty()) {
+                connection=cell;
+                Fluid type=liquid.getFluid();
+                fluid=FluidVariant.of(type instanceof FlowableFluid flowing?flowing.getStill():type);
+                parents.put(cell.asLong(),cell.asLong());frontier.enqueue(cell.asLong());
+                searching=true;
                 break;
             }
-            if (BlockUtil.getFluidWithFlowing(world, targetPos) != null) {
-                queueFluid = BlockUtil.getFluidWithFlowing(world, targetPos);
-                nextPosesToCheck.add(targetPos);
-                paths.put(targetPos, new FluidPath(targetPos, null));
-                checked.add(targetPos);
-                if (BlockUtil.getFluid(world, targetPos) != null) {
-                    queue.add(targetPos);
-                }
-                fluidConnection = targetPos;
-                break;
-            }
-            if (!world.isAirBlock(targetPos) && world.getBlockState(targetPos).getBlock() != BCFactoryBlocks.tube) {
-                break;
-            }
+            if (!state.isAir() && !isTubeBlock(world,cell)) break;
         }
-        if (nextPosesToCheck.isEmpty() || queueFluid == null) {
-            return;
-        }
-
-        Profiler debugProf = new Profiler();
-        debugProf.profilingEnabled = DEBUG_PUMP;
-        ProfilerEntry prof = ProfilerUtil.createEntry(debugProf, world.profiler);
-        Stopwatch watch = Stopwatch.createStarted();
-        debugProf.startSection("root");
-        buildQueue0(prof, queueFluid, nextPosesToCheck, checked);
-        debugProf.endSection();
-        watch.stop();
-        if (DEBUG_PUMP) {
-            ProfilerUtil.logProfilerResults(debugProf, "root", watch.elapsed(TimeUnit.NANOSECONDS));
-        }
+        if (!searching) {setCurrent(null);updateLength();retryTicks=30;}
     }
 
-    private void buildQueue0(
-        ProfilerEntry prof, Fluid queueFluid, List<BlockPos> nextPosesToCheck, Set<BlockPos> checked
-    ) {
-        prof.startSection("build");
-        EnumFacing[] directions = queueFluid.isGaseous() ? SEARCH_GASEOUS : SEARCH_NORMAL;
-        boolean isWater
-            = !BCCoreConfig.pumpsConsumeWater && FluidUtilBC.areFluidsEqual(queueFluid, FluidRegistry.WATER);
-        final int maxLengthSquared = BCCoreConfig.pumpMaxDistance * BCCoreConfig.pumpMaxDistance;
-        outer: while (!nextPosesToCheck.isEmpty()) {
-            List<BlockPos> nextPosesToCheckCopy = new ArrayList<>(nextPosesToCheck);
-            nextPosesToCheck.clear();
-            for (BlockPos posToCheck : nextPosesToCheckCopy) {
-                int count = 0;
-                for (EnumFacing side : directions) {
-                    prof.startSection("check");
-                    BlockPos offsetPos = posToCheck.offset(side);
-                    if (offsetPos.distanceSq(targetPos) > maxLengthSquared) {
-                        prof.endSection();
-                        continue;
-                    }
-                    boolean isNew = checked.add(offsetPos);
-                    prof.endSection();
-                    if (isNew) {
-                        prof.startSection("push");
-                        prof.startSection("eq_get");
-                        Fluid fluidAt = BlockUtil.getFluidWithFlowing(world, offsetPos);
-                        prof.endStartSection("eq_cmp");
-                        boolean eq = FluidUtilBC.areFluidsEqual(fluidAt, queueFluid);
-                        prof.endSection();
-                        if (eq) {
-                            prof.startSection("prevPath");
-                            FluidPath oldPath = paths.get(posToCheck);
-                            prof.endStartSection("new");
-                            FluidPath path = new FluidPath(offsetPos, oldPath);
-                            prof.endStartSection("putNew");
-                            paths.put(offsetPos, path);
-                            prof.endStartSection("getFluid");
-                            if (BlockUtil.getFluid(world, offsetPos) != null) {
-                                prof.endStartSection("addToQueue");
-                                queue.add(offsetPos);
-                            }
-                            prof.endStartSection("next");
-                            nextPosesToCheck.add(offsetPos);
-                            count++;
-                            prof.endSection();
-                        }
-                        prof.endSection();
-                    } else {
-                        // We've already tested this block: it *must* be a valid water source
-                        count++;
-                    }
-                }
-                if (isWater) {
-                    prof.startSection("water_check");
-                    if (count >= 2) {
-                        IBlockState below = world.getBlockState(posToCheck.down());
-                        // Same check as in BlockDynamicLiquid.updateTick:
-                        // if that method changes how it checks for adjacent
-                        // water sources then this also needs updating
-                        Fluid fluidBelow = BlockUtil.getFluidWithoutFlowing(below);
-                        if (
-                            FluidUtilBC.areFluidsEqual(fluidBelow, FluidRegistry.WATER) || below.getMaterial().isSolid()
-                        ) {
-                            isInfiniteWaterSource = true;
-                            prof.endSection();
-                            break outer;
-                        }
-                    }
-                    prof.endSection();
-                }
+    private void searchStep() {
+        boolean gas=FluidVariantAttributes.isLighterThanAir(fluid);
+        Direction vertical=gas?Direction.DOWN:Direction.UP;
+        Direction[] directions={vertical,Direction.NORTH,Direction.SOUTH,Direction.WEST,Direction.EAST};
+        for (int budget=SEARCH_BUDGET;budget>0 && !frontier.isEmpty();budget--) {
+            BlockPos cell=BlockPos.fromLong(frontier.dequeueLong());
+            if (!matches(cell)) continue;
+            if (source(cell)) sources.add(cell.asLong());
+            for (Direction direction:directions) {
+                BlockPos next=cell.offset(direction);
+                if (next.equals(pos) || next.getSquaredDistance(connection)>(long)lastRadius*lastRadius
+                        || parents.containsKey(next.asLong()) || !matches(next) || !connected(cell,next,direction)) continue;
+                parents.put(next.asLong(),cell.asLong());frontier.enqueue(next.asLong());
             }
         }
-        prof.endStartSection("oil_spring_search");
-        if (isOil(queueFluid)) {
-            List<BlockPos> springPositions = new ArrayList<>();
-            BlockPos center = VecUtil.replaceValue(getPos(), Axis.Y, 0);
-            for (BlockPos spring : BlockPos.getAllInBox(center.add(-10, 0, -10), center.add(10, 0, 10))) {
-                if (world.getBlockState(spring).getBlock() == BCCoreBlocks.spring) {
-                    TileEntity tile = world.getTileEntity(spring);
-                    if (tile instanceof ITileOilSpring) {
-                        springPositions.add(spring);
-                    }
-                }
-            }
-            switch (springPositions.size()) {
-                case 0:
-                    break;
-                case 1:
-                    oilSpringPos = springPositions.get(0);
-                    break;
-                default:
-                    springPositions.sort(Comparator.comparingDouble(pos::distanceSq));
-                    oilSpringPos = springPositions.get(0);
-            }
-
-        }
-        prof.endSection();
+        if (!frontier.isEmpty()) return;
+        searching=false;
+        // A saved partially paid source must survive a fresh search before its payment may be resumed.
+        if (currentPos!=null && paidFluid.equals(fluid) && sources.rem(currentPos.asLong()) && pathValid(currentPos)) {
+            progress=Math.min(COST,progress);
+        } else {setCurrent(null);nextSource();}
+        if (!updateLength()) {retryTicks=20;}
     }
 
-    private static boolean isOil(Fluid queueFluid) {
-        if (BCModules.ENERGY.isLoaded()) {
-            return FluidUtilBC.areFluidsEqual(queueFluid, BCEnergyFluids.crudeOil[0]);
+    private void setCurrent(BlockPos next) {
+        if (!Objects.equals(currentPos,next) || !paidFluid.equals(fluid)) progress=0;
+        currentPos=next;
+        paidFluid=next==null?FluidVariant.blank():fluid;
+        markChunkDirty();
+    }
+
+    private void nextSource() {
+        while (!sources.isEmpty()) {
+            BlockPos next=BlockPos.fromLong(sources.removeLong(sources.size()-1));
+            if (source(next)) {setCurrent(next);return;}
+        }
+        setCurrent(null);retryTicks=30;
+    }
+
+    private boolean pathValid(BlockPos cell) {
+        if (!source(cell) || connection==null) return false;
+        long key=cell.asLong();
+        // Parents form a tree established by the bounded-per-tick flood search.
+        for (int remaining=parents.size();remaining>0;remaining--) {
+            if (!parents.containsKey(key)) return false;
+            BlockPos here=BlockPos.fromLong(key);
+            if (!matches(here)) return false;
+            long parent=parents.get(key);
+            if (parent==key) return here.equals(connection);
+            BlockPos next=BlockPos.fromLong(parent);
+            Direction side=Direction.fromVector(next.getX()-here.getX(),next.getY()-here.getY(),next.getZ()-here.getZ());
+            if (!matches(next) || side==null || !connected(here,next,side)) return false;
+            key=parent;
         }
         return false;
     }
 
-    private boolean canDrain(BlockPos blockPos) {
-        Fluid fluid = BlockUtil.getFluid(world, blockPos);
-        return tank.isEmpty() ? fluid != null : FluidUtilBC.areFluidsEqual(fluid, tank.getFluidType());
+    /** Mirrors water regeneration: two actual source neighbors and solid/source support, with the native game rule. */
+    private boolean renewableWater(BlockPos cell) {
+        if (BCCoreConfig.pumpsConsumeWater || !fluid.isOf(Fluids.WATER)
+                || !world.getGameRules().getBoolean(GameRules.WATER_SOURCE_CONVERSION)
+                || !(world.getBlockState(cell).getBlock() instanceof FluidBlock)) return false;
+        int count=0;
+        for (Direction side:Direction.Type.HORIZONTAL) {
+            BlockPos next=cell.offset(side);
+            if (loaded(next) && world.getFluidState(next).isOf(Fluids.WATER)
+                    && world.getFluidState(next).isStill() && connected(cell,next,side)) count++;
+        }
+        BlockPos below=cell.down();
+        if (count<2 || !loaded(below)) return false;
+        var state=world.getBlockState(below);
+        return state.isSolid() || state.getFluidState().isOf(Fluids.WATER) && state.getFluidState().isStill();
     }
 
-    private void nextPos() {
-        while (!queue.isEmpty()) {
-            currentPos = queue.removeLast();
-            if (canDrain(currentPos)) {
-                updateLength();
-                return;
+    @Override protected void mine() {
+        if (world.isReceivingRedstonePower(pos)) return;
+        if (lastRadius!=radius() || lastDepth!=miningDepth()) initialized=false;
+        if (retryTicks>0) {retryTicks--;return;}
+        if (!initialized || currentPos==null && !searching) startSearch();
+        if (searching) {searchStep();if(searching)return;}
+        if (currentPos==null) return;
+        if (!pathValid(currentPos)) {initialized=false;retryTicks=30;return;}
+        // A newly placed obstruction must not let the pump draw fluid through a blocked shaft.
+        if (!updateLength()) {retryTicks=20;return;}
+        var storage=tank.getStorage();
+        if (!storage.isResourceBlank() && !storage.getResource().equals(fluid)
+                || storage.getCapacity()-storage.getAmount()<FluidConstants.BUCKET) return;
+        long added=battery.extractPower(0,Math.max(0,COST-progress));
+        progress+=added;
+        if (added>0) markChunkDirty();
+        if (progress<COST) return;
+
+        BlockPos cell=currentPos;
+        BlockState before=world.getBlockState(cell);
+        var player=FakePlayerProvider.INSTANCE.getFakePlayer((ServerWorld)world,getOwner(),cell);
+        if (!world.canPlayerModifyAt(player,cell)) {retryTicks=20;return;}
+        ItemStack previous=player.getMainHandStack();
+        player.setStackInHand(Hand.MAIN_HAND,new ItemStack(Items.BUCKET));
+        boolean renewable;
+        try {
+            var hit=new BlockHitResult(Vec3d.ofCenter(cell),Direction.UP,cell,false);
+            if (UseBlockCallback.EVENT.invoker().interact(player,world,Hand.MAIN_HAND,hit)!=ActionResult.PASS
+                    || world.getBlockState(cell)!=before || !pathValid(cell)) {retryTicks=20;return;}
+            renewable=renewableWater(cell);
+            // Reserve the complete bucket before touching the world. A failed/vetoed drain rolls this back.
+            try (Transaction transaction=Transaction.openOuter()) {
+                if (storage.insert(fluid,FluidConstants.BUCKET,transaction)!=FluidConstants.BUCKET) return;
+                if (!renewable && ((FluidDrainable)before.getBlock()).tryDrainFluid(world,cell,before).isEmpty()) {
+                    retryTicks=20;return;
+                }
+                transaction.commit();
+            }
+        } finally {player.setStackInHand(Hand.MAIN_HAND,previous);}
+        progress=0;
+        if (getOwner()!=null) {
+            AdvancementUtil.unlockAdvancement((ServerWorld)world,getOwner().getId(),new Identifier("buildcraftfactory:draining_the_world"));
+            if (fluid.getFluid()==buildcraft.energy.BCEnergyFluids.crudeOil[0]) {
+                AdvancementUtil.unlockAdvancement((ServerWorld)world,getOwner().getId(),new Identifier("buildcraftfactory:oil_platform"));
+                recordOil(cell);
             }
         }
-        currentPos = null;
-        updateLength();
+        if (!renewable) {nextSource();updateLength();}
+        markChunkDirty();
     }
 
-    @Override
-    protected BlockPos getTargetPos() {
-        if (queue.isEmpty()) {
-            return null;
-        }
-        return targetPos;
-    }
-
-    @Override
-    public void update() {
-        if (!queueBuilt && !world.isRemote) {
-            buildQueue();
-            queueBuilt = true;
-        }
-
-        super.update();
-
-        if (!world.isRemote) {
-            FluidUtilBC.pushFluidAround(world, pos, tank);
-        }
-    }
-
-    @Override
-    public void mine() {
-        if (tank.getFluidAmount() > tank.getCapacity() / 2) {
-            return;
-        }
-        long target = 10 * MjAPI.MJ;
-        if (currentPos != null && paths.containsKey(currentPos)) {
-            progress += battery.extractPower(0, target - progress);
-            if (progress < target) {
-                return;
-            }
-
-            FluidStack drain = BlockUtil.drainBlock(world, currentPos, false);
-
-            drain_attempt: {
-
-                if (drain == null) {
-                    if (DEBUG_PUMP) {
-                        BCLog.logger.info(
-                            "Pump @ " + getPos() + " tried to drain " + currentPos
-                                + " but couldn't because no fluid was drained!"
-                        );
-                    }
-                    break drain_attempt;
-                }
-
-                BlockPos invalid = getFirstInvalidPointOnPath(currentPos);
-                if (invalid != null) {
-                    if (DEBUG_PUMP) {
-                        BCLog.logger.info(
-                            "Pump @ " + getPos() + " tried to drain " + currentPos
-                                + " but couldn't because the path stopped at " + invalid + "!"
-                        );
-                    }
-                    break drain_attempt;
-                } else if (!canDrain(currentPos)) {
-                    if (DEBUG_PUMP) {
-                        BCLog.logger.info(
-                            "Pump @ " + getPos() + " tried to drain " + currentPos
-                                + " but couldn't because it couldn't be drained!"
-                        );
-                    }
-                    break drain_attempt;
-                }
-                tank.fillInternal(drain, true);
-                progress = 0;
-                isInfiniteWaterSource &= !BCCoreConfig.pumpsConsumeWater;
-                if (isInfiniteWaterSource) {
-                    isInfiniteWaterSource = FluidUtilBC.areFluidsEqual(drain.getFluid(), FluidRegistry.WATER);
-                }
-                AdvancementUtil.unlockAdvancement(getOwner().getId(), ADVANCEMENT_DRAIN_ANY);
-                if (!isInfiniteWaterSource) {
-                    BlockUtil.drainBlock(world, currentPos, true);
-                    if (isOil(drain.getFluid())) {
-                        AdvancementUtil.unlockAdvancement(getOwner().getId(), ADVANCEMENT_DRAIN_OIL);
-                        if (oilSpringPos != null) {
-                            TileEntity tile = world.getTileEntity(oilSpringPos);
-                            if (tile instanceof ITileOilSpring) {
-                                ((ITileOilSpring) tile).onPumpOil(getOwner(), currentPos);
-                            }
-                        }
-                    }
-                    paths.remove(currentPos);
-                    nextPos();
-                }
-                return;
-            }
-            if (!rebuildDelay.markTimeIfDelay(world)) {
-                return;
-            }
-        } else {
-            if (currentPos == null && !rebuildDelay.markTimeIfDelay(world)) {
-                return;
-            }
-            if (DEBUG_PUMP) {
-                if (currentPos == null) {
-                    BCLog.logger.info("Pump @ " + getPos() + " is rebuilding it's queue...");
-                } else {
-                    BCLog.logger.info(
-                        "Pump @ " + getPos() + " is rebuilding it's queue because we don't have a path for "
-                            + currentPos
-                    );
+    private void recordOil(BlockPos cell) {
+        if (oilSpringPos==null || !loaded(oilSpringPos) || !(world.getBlockEntity(oilSpringPos) instanceof ITileOilSpring)) {
+            oilSpringPos=null;
+            // World generation places the reservoir marker on the bottom layer; retain support for legacy Y=0.
+            for (int y:new int[]{world.getBottomY(),0}) {
+                for (int dx=-10;dx<=10;dx++) for (int dz=-10;dz<=10;dz++) {
+                    BlockPos candidate=new BlockPos(pos.getX()+dx,y,pos.getZ()+dz);
+                    if (loaded(candidate) && world.getBlockEntity(candidate) instanceof ITileOilSpring
+                            && (oilSpringPos==null || candidate.getSquaredDistance(pos)<oilSpringPos.getSquaredDistance(pos))) oilSpringPos=candidate;
                 }
             }
         }
-        buildQueue();
-        nextPos();
+        if (oilSpringPos!=null && loaded(oilSpringPos) && world.getBlockEntity(oilSpringPos) instanceof ITileOilSpring spring)
+            spring.onPumpOil(getOwner(),cell);
     }
 
-    @Nullable
-    private BlockPos getFirstInvalidPointOnPath(BlockPos from) {
-        FluidPath path = paths.get(from);
-        if (path == null) {
-            return from;
-        }
-        do {
-            if (BlockUtil.getFluidWithFlowing(world, path.thisPos) == null) {
-                return path.thisPos;
+    @Override public boolean onActivated(PlayerEntity player,Hand hand,Direction face,float x,float y,float z) {
+        if (!canInteractWith(player)) return false;
+        var context=ContainerItemContext.forPlayerInteraction(player,hand);
+        return world.isClient?context.find(FluidStorage.ITEM)!=null:FluidTransfers.interact(output,context,player);
+    }
+
+    @Override protected IMjReceiver createMjReceiver() {
+        return new MjBatteryReceiver(battery) {
+            @Override public boolean canReceive() { return isStorageAvailable() && !world.isClient; }
+            @Override public long getPowerRequested() { return canReceive()?super.getPowerRequested():0; }
+            @Override public long receivePower(long amount,boolean simulate) {
+                if (amount<0 || !canReceive()) return amount;
+                long left=super.receivePower(amount,simulate);
+                if (!simulate && left!=amount) markChunkDirty();
+                return left;
             }
-        } while ((path = path.parent) != null);
-        return null;
+        };
     }
 
-    // NBT
-
-    @Override
-    public void readFromNBT(NBTTagCompound nbt) {
+    @Override public void writeNbt(NbtCompound nbt) {
+        super.writeNbt(nbt);
+        if (connection!=null) nbt.put("pumpConnection",NbtHelper.fromBlockPos(connection));
+        if (oilSpringPos!=null) nbt.put("oilSpringPos",NbtHelper.fromBlockPos(oilSpringPos));
+        nbt.put("pumpPaidFluid",paidFluid.toNbt());
+    }
+    @Override public void readFromNBT(NbtCompound nbt) {
         super.readFromNBT(nbt);
-        oilSpringPos = NBTUtilBC.readBlockPos(nbt.getTag("oilSpringPos"));
+        oilSpringPos=nbt.contains("oilSpringPos")?NbtHelper.toBlockPos(nbt.getCompound("oilSpringPos")):null;
+        connection=nbt.contains("pumpConnection")?NbtHelper.toBlockPos(nbt.getCompound("pumpConnection")):null;
+        paidFluid=FluidVariant.fromNbt(nbt.getCompound("pumpPaidFluid"));
+        if (paidFluid.isBlank()) progress=0;
+        progress=Math.min(progress,COST);
+        parents.clear();frontier.clear();sources.clear();
+        initialized=searching=false;contentsDirty=true;retryTicks=0;lastRadius=lastDepth=-1;
     }
-
-    @Override
-    public NBTTagCompound writeToNBT(NBTTagCompound nbt) {
-        super.writeToNBT(nbt);
-        if (oilSpringPos != null) {
-            nbt.setTag("oilSpringPos", NBTUtilBC.writeBlockPos(oilSpringPos));
-        }
-        return nbt;
+    @Override protected void writeMinerState(PacketBufferBC buffer) {
+        tank.getStorage().getResource().toPacket(buffer);
+        buffer.writeLong(tank.getStorage().getAmount());
     }
-
-    // Networking
-
-    @Override
-    public void writePayload(int id, PacketBufferBC buffer, Side side) {
-        super.writePayload(id, buffer, side);
-        if (side == Side.SERVER) {
-            if (id == NET_RENDER_DATA) {
-                writePayload(NET_LED_STATUS, buffer, side);
-            } else if (id == NET_LED_STATUS) {
-                tank.writeToBuffer(buffer);
-            }
-        }
+    @Override protected Runnable readMinerState(PacketBufferBC buffer) throws IOException {
+        FluidVariant next=FluidVariant.fromPacket(buffer);
+        long amount=buffer.readLong();
+        if (amount<0 || amount>tank.getStorage().getCapacity() || next.isBlank()!=(amount==0))
+            throw new IOException("Invalid pump tank state");
+        return ()->{clientFluid=next;clientAmount=amount;};
     }
-
-    @Override
-    public void readPayload(int id, PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
-        super.readPayload(id, buffer, side, ctx);
-        if (side == Side.CLIENT) {
-            if (id == NET_RENDER_DATA) {
-                readPayload(NET_LED_STATUS, buffer, side, ctx);
-            } else if (id == NET_LED_STATUS) {
-                tank.readFromBuffer(buffer);
-            }
-        }
-    }
-
-    @Override
-    public void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
-        super.getDebugInfo(left, right, side);
-        left.add("fluid = " + tank.getDebugString());
-        left.add("queue size = " + queue.size());
-        left.add("infinite = " + isInfiniteWaterSource);
-    }
-
-    @Override
-    protected long getBatteryCapacity() {
-        return 50 * MjAPI.MJ;
+    @Override public void getDebugInfo(List<String> left,List<String> right,Direction side) {
+        super.getDebugInfo(left,right,side);
+        left.add("fluid = "+getFluidAmount()+" droplets of "+getFluidVariant());
+        left.add("search = "+parents.size()+" visited, "+sources.size()+" sources, "+searching);
+        left.add("oilSpring = "+oilSpringPos);
     }
 }

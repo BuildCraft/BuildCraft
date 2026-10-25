@@ -1,70 +1,45 @@
 /*
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+ * You can obtain a copy at https://mozilla.org/MPL/2.0/.
  */
-
 package buildcraft.lib.client.guide;
 
-import java.io.IOException;
-import java.util.ArrayList;
-import java.util.Deque;
-import java.util.List;
-
-import javax.annotation.Nullable;
-
-import com.google.common.collect.Queues;
-
-import org.lwjgl.input.Keyboard;
-
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.Gui;
-import net.minecraft.client.gui.GuiScreen;
-import net.minecraft.client.gui.ScaledResolution;
-import net.minecraft.client.renderer.GlStateManager;
+import java.util.*;
+import org.lwjgl.glfw.GLFW;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.item.ItemStack;
-import net.minecraft.util.ResourceLocation;
-import net.minecraft.util.math.MathHelper;
-
-import buildcraft.lib.BCLibItems;
-import buildcraft.lib.client.ToastInformation;
-import buildcraft.lib.client.guide.font.FontManager;
-import buildcraft.lib.client.guide.font.IFontRenderer;
-import buildcraft.lib.client.guide.parts.GuideChapter;
-import buildcraft.lib.client.guide.parts.GuidePageBase;
+import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
+import buildcraft.lib.client.guide.font.*;
+import buildcraft.lib.client.guide.parts.*;
 import buildcraft.lib.client.guide.parts.contents.GuidePageContents;
-import buildcraft.lib.client.sprite.SpriteNineSliced;
-import buildcraft.lib.client.sprite.SpriteRaw;
-import buildcraft.lib.gui.GuiIcon;
-import buildcraft.lib.gui.GuiStack;
-import buildcraft.lib.gui.ISimpleDrawable;
-import buildcraft.lib.gui.pos.GuiRectangle;
-import buildcraft.lib.gui.pos.IGuiArea;
-import buildcraft.lib.gui.pos.MousePosition;
-import buildcraft.lib.guide.GuideBook;
-import buildcraft.lib.guide.GuideBookRegistry;
-import buildcraft.lib.guide.GuideContentsData;
-import buildcraft.lib.misc.GuiUtil;
-import buildcraft.lib.misc.GuiUtil.AutoGlScissor;
-import buildcraft.lib.misc.LocaleUtil;
+import buildcraft.lib.client.sprite.*;
+import buildcraft.lib.gui.*;
+import buildcraft.lib.gui.pos.*;
+import buildcraft.lib.guide.*;
 
-public class GuiGuide extends GuiScreen {
-    public static final ResourceLocation ICONS_1 = Gui.ICONS;
-    public static final ResourceLocation ICONS_2 = new ResourceLocation("buildcraftlib:textures/gui/guide/icons.png");
-    public static final ResourceLocation COVER = new ResourceLocation("buildcraftlib:textures/gui/guide/cover.png");
-    public static final ResourceLocation LEFT_PAGE =
-        new ResourceLocation("buildcraftlib:textures/gui/guide/left_page.png");
-    public static final ResourceLocation RIGHT_PAGE =
-        new ResourceLocation("buildcraftlib:textures/gui/guide/right_page.png");
-    public static final ResourceLocation LEFT_PAGE_BACK =
-        new ResourceLocation("buildcraftlib:textures/gui/guide/left_page_back.png");
-    public static final ResourceLocation RIGHT_PAGE_BACK =
-        new ResourceLocation("buildcraftlib:textures/gui/guide/right_page_back.png");
-    public static final ResourceLocation LEFT_PAGE_FIRST =
-        new ResourceLocation("buildcraftlib:textures/gui/guide/left_page_first.png");
-    public static final ResourceLocation RIGHT_PAGE_LAST =
-        new ResourceLocation("buildcraftlib:textures/gui/guide/right_page_last.png");
-    public static final ResourceLocation NOTE = new ResourceLocation("buildcraftlib:textures/gui/guide/note.png");
+/** Native, resizable two-page reader. Remake by FelixMantra. */
+public class GuiGuide extends Screen {
+    public static final Identifier ICONS_1 = new Identifier("minecraft", "textures/gui/icons.png");
+    public static final Identifier ICONS_2 = new Identifier("buildcraftlib:textures/gui/guide/icons.png");
+    public static final Identifier COVER = new Identifier("buildcraftlib:textures/gui/guide/cover.png");
+    public static final Identifier LEFT_PAGE =
+        new Identifier("buildcraftlib:textures/gui/guide/left_page.png");
+    public static final Identifier RIGHT_PAGE =
+        new Identifier("buildcraftlib:textures/gui/guide/right_page.png");
+    public static final Identifier LEFT_PAGE_BACK =
+        new Identifier("buildcraftlib:textures/gui/guide/left_page_back.png");
+    public static final Identifier RIGHT_PAGE_BACK =
+        new Identifier("buildcraftlib:textures/gui/guide/right_page_back.png");
+    public static final Identifier LEFT_PAGE_FIRST =
+        new Identifier("buildcraftlib:textures/gui/guide/left_page_first.png");
+    public static final Identifier RIGHT_PAGE_LAST =
+        new Identifier("buildcraftlib:textures/gui/guide/right_page_last.png");
+    public static final Identifier NOTE = new Identifier("buildcraftlib:textures/gui/guide/note.png");
 
     public static final GuiIcon BOOK_COVER = new GuiIcon(COVER, 0, 0, 202, 248);
     public static final GuiIcon BOOK_BINDING = new GuiIcon(COVER, 204, 0, 11, 248);
@@ -157,473 +132,148 @@ public class GuiGuide extends GuiScreen {
 
     public static final IGuiArea FLOATING_CHAPTER_MENU;
 
-    private static final float BOOK_OPEN_TIME = 10f; // 20
 
     static {
         CHAPTER_MARKER_9 = new SpriteNineSliced(CHAPTER_MARKER.sprite, 8, 8, 24, 24, 32);
         CHAPTER_MARKER_9_LEFT = new SpriteNineSliced(CHAPTER_MARKER_LEFT.sprite, 8, 8, 24, 24, 24, 32);
         CHAPTER_MARKER_9_RIGHT = new SpriteNineSliced(CHAPTER_MARKER_RIGHT.sprite, 0, 8, 16, 24, 24, 32);
-
-        FLOATING_CHAPTER_MENU = GuiUtil.moveRectangleToCentre(
-            new GuiRectangle((PAGE_LEFT_TEXT.width + PAGE_RIGHT_TEXT.width) / 2, PAGE_LEFT.height - 20)
-        );
+        FLOATING_CHAPTER_MENU = IGuiArea.create(() -> 10, () -> 10, () -> 330, () -> 228);
     }
-
+    public final MinecraftClient mc = MinecraftClient.getInstance();
     public final MousePosition mouse = new MousePosition();
-
     public final GuideBook book;
     public final GuideContentsData bookData;
-
     public TypeOrder sortingOrder = SORTING_TYPES[0];
-    private boolean isOpen = false, isEditing = false;
-    private boolean isOpening = false;
-    private boolean showingContentsMenu = false;
-
-    /** Float between -90 and 90} */
-    private float openingAngleLast = -90, openingAngleNext = -90;
-
-    public int minX, minY;
-    public ItemStack tooltipStack = null;
+    public int minX, minY, guiLeft, guiTop, xSize = 386, ySize = 248;
+    public ItemStack tooltipStack;
     public final List<List<String>> tooltips = new ArrayList<>();
-
-    private final Deque<GuidePageBase> pages = Queues.newArrayDeque();
+    private final Deque<GuidePageBase> pages = new ArrayDeque<>();
     private final List<GuideChapter> chapters = new ArrayList<>();
+    private final IFontRenderer font = FontManager.INSTANCE.getOrLoadFont("SansSerif", 9);
     private GuidePageBase currentPage;
-    private IFontRenderer currentFont = FontManager.INSTANCE.getOrLoadFont("SansSerif", 9);
-    private float lastPartialTicks;
+    private TextFieldWidget search;
+    private float bookScale = 1;
+    private int generation;
 
-    public GuiGuide() {
-        this((GuideBook) null);
-    }
-
-    public GuiGuide(String bookName) {
-        this(GuideBookRegistry.INSTANCE.getBook(bookName));
-    }
-
-    private GuiGuide(@Nullable GuideBook book) {
+    public GuiGuide() { this((GuideBook) null); }
+    public GuiGuide(String name) { this(GuideBookRegistry.INSTANCE.getBook(name)); }
+    private GuiGuide(GuideBook book) {
+        super(Text.literal("BuildCraft Guide"));
         this.book = book;
-        this.bookData = book != null ? book.data : GuideManager.BOOK_ALL_DATA;
-        mc = Minecraft.getMinecraft();
+        this.bookData = book == null ? GuideManager.BOOK_ALL_DATA : book.data;
+        generation = GuideManager.INSTANCE.getGeneration();
         openPage(new GuidePageContents(this));
     }
 
-    public void openPage(GuidePageBase page) {
-        if (currentPage != null && currentPage.shouldPersistHistory()) {
-            pages.push(currentPage);
-        }
-        setPageInternal(page);
+    @Override protected void init() {
+        bookScale = Math.min(1, Math.min(width / 410f, height / 290f));
+        minX = guiLeft = Math.round((width / bookScale - xSize) / 2);
+        minY = guiTop = Math.round((height / bookScale - ySize) / 2);
+        search = new TextFieldWidget(textRenderer, Math.max(4, width / 2 - 100), 4, Math.min(200, width - 8), 16,
+            Text.translatable("buildcraft.guide.search"));
+        search.setMaxLength(128);
+        search.setChangedListener(query -> {
+            if (currentPage instanceof GuidePageContents contents) contents.setQuery(query);
+        });
+        addDrawableChild(search);
+        search.setVisible(currentPage instanceof GuidePageContents);
     }
 
-    public void closePage() {
-        if (pages.isEmpty()) {
-            mc.displayGuiScreen(null);
-        } else {
-            setPageInternal(pages.pop());
-        }
-    }
-
-    public void goBackToMenu() {
-        GuidePageBase newPage = currentPage;
-        while (!pages.isEmpty()) {
-            newPage = pages.pop();
-        }
-        setPageInternal(newPage);
-    }
-
-    private void setPageInternal(GuidePageBase page) {
-        currentPage = page;
-        refreshChapters();
-    }
-
-    public GuidePageBase getCurrentPage() {
-        return currentPage;
-    }
-
-    public IFontRenderer getCurrentFont() {
-        return this.currentFont;
-    }
-
-    public List<GuideChapter> getChapters() {
-        return chapters;
-    }
-
+    public IFontRenderer getCurrentFont() { return font; }
+    public GuidePageBase getCurrentPage() { return currentPage; }
+    public List<GuideChapter> getChapters() { return chapters; }
+    public MousePosition getMousePosition() { return mouse; }
+    public IGuiArea getBookArea() { return new GuiRectangle(minX, minY, xSize, ySize); }
+    public boolean isSmallScreen() { return width / bookScale < 590; }
     public void refreshChapters() {
         chapters.clear();
         chapters.addAll(currentPage.getChapters());
     }
-
-    @Override
-    public void updateScreen() {
-        super.updateScreen();
-        if (isOpen) {
-            currentPage.updateScreen();
-            for (GuideChapter chapter : chapters) {
-                chapter.updateScreen();
-            }
-        } else if (isOpening) {
-            openingAngleLast = openingAngleNext;
-            openingAngleNext += 180 / BOOK_OPEN_TIME;
-        }
-        if (currentPage != null) {
-            setupFontRenderer();
-            currentPage.tick();
-        }
+    private void setPage(GuidePageBase page) {
+        currentPage = Objects.requireNonNull(page);
+        page.setFontRenderer(font);
+        refreshChapters();
+        chapters.forEach(c -> { c.setFontRenderer(font); c.reset(); });
+        if (search != null) { search.setVisible(page instanceof GuidePageContents); search.setFocused(false); }
     }
-
-    public boolean isSmallScreen() {
-        return new ScaledResolution(mc).getScaledWidth() < 590;
+    public void openPage(GuidePageBase page) {
+        if (page == null) return;
+        if (currentPage != null && currentPage.shouldPersistHistory()) pages.push(currentPage);
+        while (pages.size() > 64) pages.removeLast();
+        setPage(page);
     }
-
-    @Override
-    public void drawScreen(int mouseX, int mouseY, float partialTicks) {
-        lastPartialTicks = partialTicks = mc.getRenderPartialTicks();
-        minX = (width - PAGE_LEFT.width * 2) / 2;
-        minY = (height - BOOK_COVER.height) / 2;
-        mouse.setMousePosition(mouseX, mouseY);
-        try {
-            if (isOpen) {
-                drawOpen(partialTicks);
-            } else if (isOpening) {
-                drawOpening(partialTicks);
-            } else {
-                drawCover();
-            }
-        } catch (Throwable t) {
-            // Temporary fix for crash report classes crashing so we can see the ACTUAL error
-            t.printStackTrace();
-            throw new RuntimeException(t);
-        }
+    public void navigateTo(GuidePageBase page) { openPage(page); }
+    public void navigateTo(GuideChapter chapter) { chapter.navigate(); }
+    public void closePage() { if (pages.isEmpty()) close(); else setPage(pages.pop()); }
+    public void goBackToMenu() {
+        pages.clear();
+        setPage(new GuidePageContents(this));
+        if (search != null) search.setText("");
     }
-
-    public float getLastPartialTicks() {
-        return this.lastPartialTicks;
+    @Override public void tick() {
+        if (generation != GuideManager.INSTANCE.getGeneration()) {
+            generation = GuideManager.INSTANCE.getGeneration();
+            pages.clear();
+            GuidePageBase fresh = currentPage.createReloaded();
+            setPage(fresh == null ? new GuidePageContents(this) : fresh);
+        }
+        currentPage.updateScreen();
+        currentPage.tick();
+        for (GuideChapter chapter : chapters) chapter.updateScreen();
+        if (search != null) search.tick();
     }
-
-    public void drawTooltip(ItemStack stack, int x, int y) {
-        renderToolTip(stack, x, y);
-    }
-
-    private void drawCover() {
-        minX = (width - BOOK_COVER.width) / 2;
-        minY = (height - BOOK_COVER.height) / 2;
-
-        mc.renderEngine.bindTexture(COVER);
-        BOOK_COVER.drawAt(minX, minY);
-    }
-
-    private void drawOpening(float partialTicks) {
-        minX = (width - BOOK_COVER.width) / 2;
-        minY = (height - BOOK_COVER.height) / 2;
-
-        float openingAngle = openingAngleLast * (1 - partialTicks) + openingAngleNext * partialTicks;
-        float sin = MathHelper.sin((float) (openingAngle * Math.PI / 180));
-        if (sin < 0) {
-            sin *= -1;
-        }
-        if (openingAngle >= 90) {
-            isOpen = true;
-        }
-        if (openingAngle < 0) {
-            minX = (width - BOOK_COVER.width) / 2;
-            minY = (height - BOOK_COVER.height) / 2;
-
-            int coverWidth = (int) (sin * BOOK_COVER.width);
-            sin = 1 - sin;
-            float offset = sin * 50;
-            int bindingWidth = (int) (sin * BOOK_BINDING.width);
-
-            mc.renderEngine.bindTexture(RIGHT_PAGE);
-            PAGE_RIGHT.drawAt(minX + BOOK_COVER.width - PAGE_RIGHT.width, minY);
-
-            mc.renderEngine.bindTexture(COVER);
-
-            // BOOK_COVER.drawScaledInside(minX, minY, coverWidth, BOOK_COVER.height);
-            // BOOK_COVER.drawCustomQuad(
-            // minX, minY + BOOK_COVER.height,
-            // minX + coverWidth, minY + BOOK_COVER.height,
-            // minX + coverWidth, minY,
-            // minX, minY
-            // ); // like drawScaledInside, but using drawCustomQuad
-            BOOK_COVER.drawCustomQuad(
-                minX, minY + BOOK_COVER.height, minX + coverWidth, minY + BOOK_COVER.height + offset, minX + coverWidth,
-                minY - offset, minX, minY
-            );
-
-            BOOK_BINDING.drawScaledInside(
-                (int) (minX + coverWidth - bindingWidth * 0.5), (int) (minY - offset), bindingWidth,
-                (int) (BOOK_BINDING.height + offset * 2)
-            );
-
-        } else if (openingAngle == 0) {
-            minX = (width - BOOK_COVER.width) / 2;
-            minY = (height - BOOK_COVER.height) / 2;
-
-            mc.renderEngine.bindTexture(RIGHT_PAGE);
-            PAGE_RIGHT.drawAt(minX + BOOK_COVER.width - PAGE_LEFT.width, minY);
-
-            mc.renderEngine.bindTexture(COVER);
-            BOOK_COVER.drawAt(minX, minY);
-        } else if (openingAngle > 0) {
-            int pageWidth = (int) (sin * PAGE_LEFT.width);
-            int bindingWidth = (int) ((1 - sin) * BOOK_BINDING.width);
-
-            float offset = (1 - sin) * 50;
-
-            minX = (width - PAGE_LEFT.width - pageWidth) / 2;
-            minY = (height - BOOK_COVER.height) / 2;
-
-            mc.renderEngine.bindTexture(RIGHT_PAGE);
-            PAGE_RIGHT.drawAt(minX + pageWidth + bindingWidth, minY);
-
-            mc.renderEngine.bindTexture(LEFT_PAGE);
-            // PAGE_LEFT.drawCustomQuad(
-            // minX + bindingWidth, minY + PAGE_LEFT.height + offset,
-            // minX + bindingWidth + pageWidth, minY + PAGE_LEFT.height,
-            // minX + bindingWidth + pageWidth, minY,
-            // minX + bindingWidth, minY - offset
-            // );
-            PAGE_LEFT.drawCustomQuad(
-                minX + bindingWidth, minY + PAGE_LEFT.height + offset, minX + bindingWidth + pageWidth, minY
-                    + PAGE_LEFT.height, minX + bindingWidth + pageWidth, minY, minX + bindingWidth, minY - offset
-            );
-            // PAGE_LEFT.drawScaledInside(minX + bindingWidth, minY, pageWidth, PAGE_LEFT.height);
-
-            mc.renderEngine.bindTexture(COVER);
-            BOOK_BINDING.drawScaledInside(
-                (int) (minX + bindingWidth * 0.5), (int) (minY - offset), bindingWidth, (int) (BOOK_BINDING.height
-                    + offset * 2)
-            );
-
-            mc.renderEngine.bindTexture(ICONS_2);
-        }
-    }
-
-    private void drawOpen(float partialTicks) {
-
-        int cp = currentPage.getPage();
-        int pc = currentPage.getPageCount();
-        boolean isHalfPageShown = cp + 1 == pc;
-        {
-            (cp == 0 ? PAGE_LEFT_FIRST : PAGE_LEFT).drawAt(minX, minY);
-            final GuiIcon lastPageIcon;
-            if (cp + 2 == pc) {
-                lastPageIcon = PAGE_RIGHT_LAST;
-            } else if (isHalfPageShown) {
-                lastPageIcon = PAGE_RIGHT_BACK;
-            } else {
-                lastPageIcon = PAGE_RIGHT;
-            }
-
-            lastPageIcon.drawAt(minX + PAGE_LEFT.width, minY);
-        }
-
-        // Now draw the actual contents of the book
-        String title = currentPage.getTitle();
-        if (title != null) {
-            final int x;
-            int titleWidth = currentFont.getStringWidth(title);
-            if (isHalfPageShown) {
-                x = (int) (minX + PAGE_LEFT_TEXT.x + (PAGE_LEFT_TEXT.width - titleWidth) / 2);
-            } else {
-                x = (width - titleWidth) / 2;
-            }
-            currentFont.drawString(title, x, minY + 12, 0x90816a);
-        }
-
+    @Override public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+        renderBackground(context);
+        mouse.setMousePosition(mouseX / bookScale, mouseY / bookScale);
         tooltipStack = null;
         tooltips.clear();
-        setupFontRenderer();
-        for (GuideChapter chapter : chapters) {
-            chapter.reset();
-        }
-
-        currentPage.renderFirstPage(
-            minX + (int) PAGE_LEFT_TEXT.x, minY + (int) PAGE_LEFT_TEXT.y, (int) PAGE_LEFT_TEXT.width,
-            (int) PAGE_LEFT_TEXT.height
-        );
-        int secondPageX = minX + PAGE_LEFT.width + (int) PAGE_RIGHT_TEXT.x;
-        if (!isHalfPageShown) {
-            currentPage.renderSecondPage(
-                secondPageX, minY + (int) PAGE_RIGHT_TEXT.y, (int) PAGE_RIGHT_TEXT.width, (int) PAGE_RIGHT_TEXT.height
-            );
-        }
-
-        boolean drawContents = true;
-        boolean smallScreen = isSmallScreen();
-        if (smallScreen) {
-            drawContents = showingContentsMenu;
-
-            String str = LocaleUtil.localize("buildcraft.guide.chapter_list");
-            if (showingContentsMenu) {
-                CHAPTER_MARKER_9.draw(FLOATING_CHAPTER_MENU);
-                currentFont.drawString(
-                    str, (int) FLOATING_CHAPTER_MENU.getX() + 7, (int) FLOATING_CHAPTER_MENU.getY() + 7, 0
-                );
-            } else {
-                boolean isHovered = new GuiRectangle(secondPageX, minY, 80, 10).contains(mouse);
-                int hoverOffset = isHovered ? -5 : 0;
-                int y = minY + hoverOffset;
-
-                int strWidth = currentFont.getStringWidth(str);
-                try (AutoGlScissor scissor = GuiUtil.scissor(secondPageX, 0, strWidth + 20, minY + 10)) {
-                    CHAPTER_MARKER_9.draw(secondPageX, y, strWidth + 20, 100);
-                    currentFont.drawString(str, secondPageX + 10, y + 3, 0);
+        try (GuiDrawContext frame = GuiDrawContext.use(context)) {
+            context.getMatrices().push();
+            try {
+                context.getMatrices().scale(bookScale, bookScale, 1);
+                context.setShaderColor(1, 1, 1, 1);
+                PAGE_LEFT.drawAt(minX, minY);
+                PAGE_RIGHT.drawAt(minX + PAGE_LEFT.width, minY);
+                currentPage.renderFirstPage(minX + 23, minY + 25, PAGE_WIDTH, PAGE_HEIGHT);
+                currentPage.renderSecondPage(minX + 193 + 4, minY + 25, PAGE_WIDTH, PAGE_HEIGHT);
+                if (!isSmallScreen()) {
+                    int drawn = 0;
+                    for (GuideChapter chapter : chapters) if (!chapter.hasParent()) drawn += chapter.draw(drawn, delta, false);
                 }
+                (BACK_POSITION.offset(minX, minY).contains(mouse) ? BACK_HOVERED : BACK).drawAt(BACK_POSITION.offset(minX, minY));
+                font.drawString("Remake by FelixMantra", minX + 105, minY + 250, 0xFFFFFFFF);
+            } finally {
+                context.getMatrices().pop();
+                context.setShaderColor(1, 1, 1, 1);
             }
-        }
-
-        if (drawContents) {
-            int chapterIndex = 0;
-            for (GuideChapter chapter : chapters) {
-                if (chapter.hasParent()) {
-                    continue;
-                }
-                chapterIndex += chapter.draw(chapterIndex, partialTicks, smallScreen);
-            }
-        }
-
-        // Draw the back button if there are any pages on the stack
-        if (!pages.isEmpty()) {
-            GuiIcon icon = BACK;
-            IGuiArea position = BACK_POSITION.offset(minX, minY);
-            if (position.contains(mouse)) {
-                icon = BACK_HOVERED;
-            }
-            icon.drawAt(position);
-        }
-
-        // Reset the colour
-        GlStateManager.color(1, 1, 1);
-        if (tooltipStack != null) {
-            renderToolTip(tooltipStack, (int) mouse.getX(), (int) mouse.getY());
-        } else if (!tooltips.isEmpty()) {
-            int y = (int) mouse.getY();
-            for (List<String> tooltip : tooltips) {
-                drawHoveringText(tooltip, (int) mouse.getX(), y);
-                y += tooltip.size() * fontRenderer.FONT_HEIGHT + 10;
-            }
+            super.render(context, mouseX, mouseY, delta);
+            if (tooltipStack != null) context.drawItemTooltip(textRenderer, tooltipStack, mouseX, mouseY);
+            else if (!tooltips.isEmpty()) context.drawTooltip(textRenderer,
+                tooltips.get(0).stream().map(Text::literal).map(t -> (Text)t).toList(), mouseX, mouseY);
         }
     }
-
-    public void setupFontRenderer() {
-        currentPage.setFontRenderer(currentFont);
+    @Override public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        if (super.mouseClicked(mouseX, mouseY, button)) return true;
+        mouse.setMousePosition(mouseX / bookScale, mouseY / bookScale);
+        if (button == 1) { closePage(); return true; }
+        if (button != 0) return false;
+        if (BACK_POSITION.offset(minX, minY).contains(mouse)) { closePage(); return true; }
+        if (!isSmallScreen()) for (GuideChapter chapter : List.copyOf(chapters)) if (chapter.handleClick() != 0) return true;
+        GuidePageBase target = currentPage;
+        int index = target.getPage();
+        target.handleMouseClick(minX + 23, minY + 25, PAGE_WIDTH, PAGE_HEIGHT, (int)mouse.getX(), (int)mouse.getY(), button, index, false);
+        if (currentPage == target) target.handleMouseClick(minX + 197, minY + 25, PAGE_WIDTH, PAGE_HEIGHT,
+            (int)mouse.getX(), (int)mouse.getY(), button, index + 1, false);
+        return true;
     }
-
-    @Override
-    protected void mouseClicked(int mouseX, int mouseY, int mouseButton) throws IOException {
-        mouse.setMousePosition(mouseX, mouseY);
-        // Primary mouse button
-        if (mouseButton == 0) {
-            if (isOpen) {
-                int page0xMin = this.minX + (int) PAGE_LEFT_TEXT.x;
-                int page0xMax = page0xMin + (int) PAGE_LEFT_TEXT.width;
-                int page1xMin = this.minX + PAGE_LEFT.width + (int) PAGE_RIGHT_TEXT.x;
-                int page1xMax = page1xMin + (int) PAGE_RIGHT_TEXT.width;
-                int pageYMin = this.minY + (int) PAGE_RIGHT_TEXT.y;
-                int pageYMax = pageYMin + (int) PAGE_RIGHT_TEXT.height;
-
-                GuidePageBase current = currentPage;
-                current.setFontRenderer(currentFont);
-
-                for (GuideChapter chapter : chapters) {
-                    int clickResult = chapter.handleClick();
-                    if (clickResult > 0) {
-                        if (showingContentsMenu && clickResult == 1) {
-                            showingContentsMenu = false;
-                        }
-                        return;
-                    }
-                }
-
-                if (isSmallScreen()) {
-                    if (showingContentsMenu) {
-                        double menuWidth = (PAGE_LEFT_TEXT.width + PAGE_RIGHT_TEXT.width) / 2;
-                        double menuHeight = PAGE_LEFT.height - 20;
-                        IGuiArea menuRect = GuiUtil.moveRectangleToCentre(new GuiRectangle(menuWidth, menuHeight));
-                        if (!menuRect.contains(mouse)) {
-                            showingContentsMenu = false;
-                            return;
-                        }
-                        return;
-                    } else {
-                        int secondPageX = minX + PAGE_LEFT.width + (int) PAGE_RIGHT_TEXT.x;
-                        if (new GuiRectangle(secondPageX, minY, 80, 10).contains(mouse)) {
-                            showingContentsMenu = true;
-                            return;
-                        }
-                    }
-                }
-
-                current.handleMouseClick(
-                    page0xMin, pageYMin, page0xMax - page0xMin, pageYMax - pageYMin, mouseX, mouseY, mouseButton,
-                    currentPage.getPage(), isEditing
-                );
-                current.handleMouseClick(
-                    page1xMin, pageYMin, page1xMax - page1xMin, pageYMax - pageYMin, mouseX, mouseY, mouseButton,
-                    currentPage.getPage() + 1, isEditing
-                );
-
-                if ((!pages.isEmpty()) && BACK_POSITION.offset(minX, minY).contains(mouse)) {
-                    closePage();
-                }
-
-            } else {
-                if (
-                    mouseX >= minX && mouseY >= minY && mouseX <= minX + BOOK_COVER.width && mouseY <= minY
-                        + BOOK_COVER.height
-                ) {
-                    if (isOpening) {// So you can double-click to open it instantly
-                        isOpen = true;
-                    }
-                    isOpening = true;
-                }
-            }
-        }
+    @Override public boolean keyPressed(int key, int scan, int mods) {
+        if (super.keyPressed(key, scan, mods)) return true;
+        if (search != null && search.isFocused()) return false;
+        if (key == GLFW.GLFW_KEY_RIGHT || key == GLFW.GLFW_KEY_PAGE_DOWN) currentPage.nextPage();
+        else if (key == GLFW.GLFW_KEY_LEFT || key == GLFW.GLFW_KEY_PAGE_UP) currentPage.lastPage();
+        else if (key == GLFW.GLFW_KEY_BACKSPACE) closePage();
+        else return false;
+        return true;
     }
-
-    @Override
-    protected void keyTyped(char typedChar, int keyCode) throws IOException {
-        super.keyTyped(typedChar, keyCode);
-        if (currentPage.keyTyped(typedChar, keyCode)) {
-            return;
-        }
-        if (Keyboard.isKeyDown(Keyboard.KEY_F3) && keyCode == Keyboard.KEY_T) {
-            GuideManager.INSTANCE.reload();
-            while (true) {
-                currentPage = currentPage.createReloaded();
-                if (currentPage != null) {
-                    break;
-                }
-                currentPage = pages.poll();
-                if (currentPage == null) {
-                    throw new IllegalStateException("Didn't find the contents page!");
-                }
-            }
-            GuidePageBase[] history = pages.toArray(new GuidePageBase[0]);
-            pages.clear();
-            for (int i = 0; i < history.length; i++) {
-                GuidePageBase page = history[i].createReloaded();
-                if (page != null) {
-                    pages.add(page);
-                }
-            }
-            refreshChapters();
-            ISimpleDrawable icon = null;
-            if (BCLibItems.guide != null) {
-                GuiStack stackIcon = new GuiStack(new ItemStack(BCLibItems.guide));
-                icon = (x, y) -> stackIcon.drawAt(x + 8, y + 8);
-            }
-            mc.getToastGui().add(new ToastInformation("buildcraft.guide_book.reloaded", icon));
-        }
-        if (keyCode == mc.gameSettings.keyBindLeft.getKeyCode()) {
-            currentPage.lastPage();
-        } else if (keyCode == mc.gameSettings.keyBindRight.getKeyCode()) {
-            currentPage.nextPage();
-        }
-    }
-
-    @Override
-    public boolean doesGuiPauseGame() {
-        return false;
-    }
+    @Override public boolean shouldPause() { return false; }
 }

@@ -24,10 +24,10 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonSyntaxException;
 
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.texture.TextureAtlasSprite;
-import net.minecraft.util.JsonUtils;
-import net.minecraft.util.ResourceLocation;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.texture.Sprite;
+import net.minecraft.util.JsonHelper;
+import net.minecraft.util.Identifier;
 
 import buildcraft.api.core.BCLog;
 
@@ -36,13 +36,9 @@ import buildcraft.lib.client.model.ModelUtil;
 import buildcraft.lib.client.model.ModelUtil.TexturedFace;
 import buildcraft.lib.client.model.MutableQuad;
 import buildcraft.lib.client.model.ResourceLoaderContext;
-import buildcraft.lib.client.reload.ReloadManager;
-import buildcraft.lib.client.reload.ReloadSource;
-import buildcraft.lib.client.reload.SourceType;
 import buildcraft.lib.expression.FunctionContext;
 import buildcraft.lib.json.JsonVariableObject;
 import buildcraft.lib.misc.JsonUtil;
-import buildcraft.lib.misc.SpriteUtil;
 
 /** {@link JsonModel} but any element can change depending on variables. */
 public class JsonVariableModel extends JsonVariableObject {
@@ -52,17 +48,15 @@ public class JsonVariableModel extends JsonVariableObject {
     public final JsonModelRule[] rules;
     public final JsonVariableModelPart[] cutoutElements, translucentElements;
 
-    public static JsonVariableModel deserialize(ResourceLocation from, FunctionContext fnCtx)
+    public static JsonVariableModel deserialize(Identifier from, FunctionContext fnCtx)
         throws JsonParseException, IOException {
         return deserialize(from, fnCtx, new ResourceLoaderContext());
     }
 
-    public static JsonVariableModel deserialize(ResourceLocation from, FunctionContext fnCtx, ResourceLoaderContext ctx)
+    public static JsonVariableModel deserialize(Identifier from, FunctionContext fnCtx, ResourceLoaderContext ctx)
         throws JsonParseException, IOException {
         try (InputStreamReader isr = ctx.startLoading(from)) {
             return new JsonVariableModel(JsonUtil.inlineCustom(new Gson().fromJson(isr, JsonObject.class)), fnCtx, ctx);
-        } finally {
-            ctx.finishLoading();
         }
     }
 
@@ -98,13 +92,13 @@ public class JsonVariableModel extends JsonVariableObject {
 
         if (obj.has("values")) {
             fnCtx = new FunctionContext(fnCtx);
-            putVariables(JsonUtils.getJsonObject(obj, "values"), fnCtx);
+            putVariables(JsonHelper.getObject(obj, "values"), fnCtx);
         }
 
         if (obj.has("parent")) {
-            String parentName = JsonUtils.getString(obj, "parent");
+            String parentName = JsonHelper.getString(obj, "parent");
             parentName += ".json";
-            ResourceLocation from = new ResourceLocation(parentName);
+            Identifier from = new Identifier(parentName);
             JsonVariableModel parent;
             try {
                 parent = deserialize(from, fnCtx, ctx);
@@ -112,26 +106,26 @@ public class JsonVariableModel extends JsonVariableObject {
                 throw new JsonParseException("Didn't find the parent '" + parentName + "'!", e);
             }
             ambf = parent.ambientOcclusion;
-            if (!JsonUtils.getBoolean(obj, "textures_reset", false)) {
+            if (!JsonHelper.getBoolean(obj, "textures_reset", false)) {
                 textures.putAll(parent.textures);
             }
             variables.putAll(parent.variables);
-            if (!JsonUtils.getBoolean(obj, "cutout_replace", false)) {
+            if (!JsonHelper.getBoolean(obj, "cutout_replace", false)) {
                 Collections.addAll(cutout, parent.cutoutElements);
             }
-            if (!JsonUtils.getBoolean(obj, "translucent_replace", false)) {
+            if (!JsonHelper.getBoolean(obj, "translucent_replace", false)) {
                 Collections.addAll(translucent, parent.translucentElements);
             }
-            if (!JsonUtils.getBoolean(obj, "rules_replace", false)) {
+            if (!JsonHelper.getBoolean(obj, "rules_replace", false)) {
                 Collections.addAll(rulesP, parent.rules);
             }
         }
 
-        ambientOcclusion = JsonUtils.getBoolean(obj, "ambientocclusion", ambf);
+        ambientOcclusion = JsonHelper.getBoolean(obj, "ambientocclusion", ambf);
         deserializeTextures(obj.get("textures"));
         if (obj.has("variables")) {
             fnCtx = new FunctionContext(fnCtx);
-            putVariables(JsonUtils.getJsonObject(obj, "variables"), fnCtx);
+            putVariables(JsonHelper.getObject(obj, "variables"), fnCtx);
         }
         finaliseVariables();
 
@@ -139,8 +133,8 @@ public class JsonVariableModel extends JsonVariableObject {
         if (obj.has("elements")) {
             Collections.addAll(cutout, deserializePartArray(obj, "elements", fnCtx, ctx, require));
         } else {
-            Collections.addAll(cutout, deserializePartArray(obj, "cutout", fnCtx, ctx, require));
-            Collections.addAll(translucent, deserializePartArray(obj, "translucent", fnCtx, ctx, require));
+            Collections.addAll(cutout, deserializePartArray(obj, "cutout", fnCtx, ctx, require && !obj.has("translucent")));
+            Collections.addAll(translucent, deserializePartArray(obj, "translucent", fnCtx, ctx, false));
         }
         cutoutElements = cutout.toArray(new JsonVariableModelPart[cutout.size()]);
         translucentElements = translucent.toArray(new JsonVariableModelPart[translucent.size()]);
@@ -159,6 +153,8 @@ public class JsonVariableModel extends JsonVariableObject {
     /** Creates a half copy of this -- textures are fully copied, but everything else is taken dierctly (as its
      * effectivly immutable) */
     public JsonVariableModel(JsonVariableModel from) {
+        variables = new LinkedHashMap<>(from.variables);
+        finaliseVariables();
         textures = new HashMap<>(from.textures);
         cutoutElements = from.cutoutElements;
         translucentElements = from.translucentElements;
@@ -166,11 +162,10 @@ public class JsonVariableModel extends JsonVariableObject {
         ambientOcclusion = from.ambientOcclusion;
     }
 
-    public void onTextureStitchPre(ResourceLocation modelLocation, Set<ResourceLocation> toRegisterSprites) {
+    public void onTextureStitchPre(Identifier modelLocation, Set<Identifier> toRegisterSprites) {
         if (ModelHolderRegistry.DEBUG) {
             BCLog.logger.info("[lib.model] The model " + modelLocation + " requires these sprites:");
         }
-        ReloadSource srcModel = new ReloadSource(modelLocation, SourceType.MODEL);
         for (Entry<String, JsonTexture> entry : textures.entrySet()) {
             JsonTexture lookup = entry.getValue();
             String location = lookup.location;
@@ -178,11 +173,8 @@ public class JsonVariableModel extends JsonVariableObject {
                 // its somewhere else in the map so we don't need to register it twice
                 continue;
             }
-            ResourceLocation textureLoc = new ResourceLocation(location);
+            Identifier textureLoc = new Identifier(location);
             toRegisterSprites.add(textureLoc);
-            // Allow transitive deps
-            ReloadSource srcSprite = new ReloadSource(SpriteUtil.transformLocation(textureLoc), SourceType.SPRITE);
-            ReloadManager.INSTANCE.addDependency(srcSprite, srcModel);
             if (ModelHolderRegistry.DEBUG) {
                 BCLog.logger.info("[lib.model]  - " + location);
             }
@@ -211,18 +203,22 @@ public class JsonVariableModel extends JsonVariableObject {
         }
     }
 
-    private TexturedFace lookupTexture(String lookup) {
-        int attempts = 0;
+    public JsonTexture resolveTexture(String lookup) {
+        Set<String> visited = new java.util.HashSet<>();
         JsonTexture texture = new JsonTexture(lookup);
-        TextureAtlasSprite sprite;
-        while (texture.location.startsWith("#") && attempts < 10) {
+        while (texture.location.startsWith("#")) {
+            if (!visited.add(texture.location)) throw new JsonSyntaxException("Cyclic texture reference: " + visited);
             JsonTexture tex = textures.get(texture.location);
-            if (tex == null) break;
-            else texture = texture.inParent(tex);
-            attempts++;
+            if (tex == null) throw new JsonSyntaxException("Undefined texture reference: " + texture.location);
+            texture = texture.inParent(tex);
         }
-        lookup = texture.location;
-        sprite = Minecraft.getMinecraft().getTextureMapBlocks().getAtlasSprite(lookup);
+        return texture;
+    }
+
+    private TexturedFace lookupTexture(String lookup) {
+        JsonTexture texture = resolveTexture(lookup);
+        Sprite sprite = MinecraftClient.getInstance().getSpriteAtlas(net.minecraft.screen.PlayerScreenHandler.BLOCK_ATLAS_TEXTURE)
+            .apply(new Identifier(texture.location));
         TexturedFace face = new TexturedFace();
         face.sprite = sprite;
         face.faceData = texture.faceData;

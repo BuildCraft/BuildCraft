@@ -7,27 +7,21 @@
 package buildcraft.lib.misc;
 
 import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.UUID;
 
 import com.mojang.authlib.GameProfile;
 
-import net.minecraft.entity.player.EntityPlayer;
+import net.fabricmc.fabric.api.entity.FakePlayer;
+import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.world.WorldServer;
-
-import buildcraft.api.core.BCLog;
+import net.minecraft.world.GameMode;
 import buildcraft.api.core.IFakePlayerProvider;
 
-import buildcraft.lib.fake.FakePlayerBC;
-
+/** Uses Fabric's connection-safe fake players and weak-value world/profile cache. */
 public enum FakePlayerProvider implements IFakePlayerProvider {
     INSTANCE;
 
-    /** The default {@link GameProfile} to use if a tile entity cannot determine its real owner. Most of the time this
-     * shouldn't be necessary, as we should be able to get a {@link GameProfile} from all {@link EntityPlayer}'s that
-     * place or create tiles/robots */
+    /** The default {@link GameProfile} to use if a tile entity cannot determine its real owner. */
     @Deprecated
     public static final GameProfile NULL_PROFILE;
 
@@ -36,34 +30,26 @@ public enum FakePlayerProvider implements IFakePlayerProvider {
         NULL_PROFILE = new GameProfile(id, "[BuildCraft]");
     }
 
-    private final Map<GameProfile, FakePlayerBC> players = new HashMap<>();
-
     @Override
-    @Deprecated
-    public FakePlayerBC getBuildCraftPlayer(WorldServer world) {
-        return getFakePlayer(world, NULL_PROFILE, BlockPos.ORIGIN);
+    public FakePlayer getBuildCraftPlayer(ServerWorld world) {
+        return getFakePlayer(world, NULL_PROFILE);
     }
 
     @Override
-    public FakePlayerBC getFakePlayer(WorldServer world, GameProfile profile) {
-        return getFakePlayer(world, profile, BlockPos.ORIGIN);
-    }
-
-    @Override
-    public FakePlayerBC getFakePlayer(WorldServer world, GameProfile profile, BlockPos pos) {
-        if (profile == null) {
-            BCLog.logger.warn("[lib.fake] Null GameProfile! This is a bug!", new IllegalArgumentException());
-            profile = NULL_PROFILE;
-        }
-        FakePlayerBC player = players.computeIfAbsent(profile, p -> new FakePlayerBC(world, p));
-        player.world = world;
-        player.posX = pos.getX();
-        player.posY = pos.getY();
-        player.posZ = pos.getZ();
+    public FakePlayer getFakePlayer(ServerWorld world, GameProfile owner) {
+        GameProfile profile = owner == null || owner.getId() == null ? NULL_PROFILE : owner;
+        // Minecraft probes legacy statistics filenames using the profile name. Keep it
+        // filesystem-safe on Windows while retaining the real owner's UUID for protection mods.
+        GameProfile machineProfile = new GameProfile(profile.getId(), "[BuildCraft]");
+        FakePlayer player = FakePlayer.get(world, machineProfile);
+        player.interactionManager.changeGameMode(GameMode.SURVIVAL);
         return player;
     }
 
-    public void unloadWorld(WorldServer world) {
-        players.values().removeIf(entry -> entry.world == world);
+    @Override
+    public FakePlayer getFakePlayer(ServerWorld world, GameProfile owner, BlockPos pos) {
+        FakePlayer player = getFakePlayer(world, owner);
+        player.refreshPositionAndAngles(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, 0, 0);
+        return player;
     }
 }

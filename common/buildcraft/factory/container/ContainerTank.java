@@ -6,8 +6,8 @@
 
 package buildcraft.factory.container;
 
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.inventory.Slot;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.screen.slot.Slot;
 import net.minecraft.item.ItemStack;
 
 import buildcraft.lib.gui.ContainerBCTile;
@@ -18,8 +18,12 @@ import buildcraft.factory.tile.TileTank;
 public class ContainerTank extends ContainerBCTile<TileTank> {
     public final WidgetFluidTank widgetTank;
 
-    public ContainerTank(EntityPlayer player, TileTank tank) {
-        super(player, tank);
+    public ContainerTank(PlayerEntity player, TileTank tank) {
+        this(player, 0, tank);
+    }
+
+    public ContainerTank(PlayerEntity player, int syncId, TileTank tank) {
+        super(buildcraft.factory.BCFactoryScreens.TANK, player, syncId, tank);
 
         addFullPlayerInventory(99);
 
@@ -27,22 +31,15 @@ public class ContainerTank extends ContainerBCTile<TileTank> {
     }
 
     @Override
-    public ItemStack transferStackInSlot(EntityPlayer player, int index) {
-        // The only slots are player slots -- try to interact with the tank
-
-        if (!player.world.isRemote) {
-            Slot slot = inventorySlots.get(index);
-            ItemStack stack = slot.getStack();
-            ItemStack original = stack.copy();
-            stack = tile.tank.transferStackToTank(this, stack);
-            tile.balanceTankFluids();
-            if (!ItemStack.areItemStacksEqual(stack, original)) {
-                slot.putStack(stack);
-                detectAndSendChanges();
-                return ItemStack.EMPTY;
+    public ItemStack quickMove(PlayerEntity player, int index) {
+        if (!player.getWorld().isClient && canUse(player) && index >= 0 && index < slots.size()) {
+            Slot slot = slots.get(index);
+            if (slot.inventory == player.getInventory() && tile.tank.interactInventorySlot(this, slot)) {
+                tile.balanceTankFluids();
+                sendContentUpdates();
             }
         }
-
-        return super.transferStackInSlot(player, index);
+        // Fluid exchange already changed the actual inventory transactionally; no ordinary item move occurred.
+        return ItemStack.EMPTY;
     }
 }

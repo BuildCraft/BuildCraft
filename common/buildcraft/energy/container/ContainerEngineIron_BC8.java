@@ -1,63 +1,27 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.energy.container;
 
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.inventory.Slot;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.item.ItemStack;
-
 import buildcraft.lib.gui.ContainerBCTile;
 import buildcraft.lib.gui.widget.WidgetFluidTank;
-
 import buildcraft.energy.tile.TileEngineIron_BC8;
 
 public class ContainerEngineIron_BC8 extends ContainerBCTile<TileEngineIron_BC8> {
-    public final WidgetFluidTank widgetTankFuel;
-    public final WidgetFluidTank widgetTankCoolant;
-    public final WidgetFluidTank widgetTankResidue;
-
-    public ContainerEngineIron_BC8(EntityPlayer player, TileEngineIron_BC8 engine) {
-        super(player, engine);
-
+    public final WidgetFluidTank widgetTankFuel, widgetTankCoolant, widgetTankResidue;
+    public ContainerEngineIron_BC8(PlayerEntity player, TileEngineIron_BC8 tile) { this(player, 0, tile); }
+    public ContainerEngineIron_BC8(PlayerEntity player, int syncId, TileEngineIron_BC8 tile) {
+        super(buildcraft.energy.BCEnergyScreens.IRON, player, syncId, tile);
         addFullPlayerInventory(95);
-
-        widgetTankFuel = addWidget(new WidgetFluidTank(this, engine.tankFuel));
-        widgetTankCoolant = addWidget(new WidgetFluidTank(this, engine.tankCoolant));
-        widgetTankResidue = addWidget(new WidgetFluidTank(this, engine.tankResidue));
+        widgetTankFuel = addWidget(new WidgetFluidTank(this, tile.tankFuel));
+        widgetTankCoolant = addWidget(new WidgetFluidTank(this, tile.tankCoolant));
+        widgetTankResidue = addWidget(new WidgetFluidTank(this, tile.tankResidue));
     }
-
-    @Override
-    public ItemStack transferStackInSlot(EntityPlayer player, int index) {
-        // The only slots are player slots -- try to interact with all of the tanks
-
-        if (!player.world.isRemote) {
-            Slot slot = inventorySlots.get(index);
-            ItemStack stack = slot.getStack();
-            ItemStack original = stack.copy();
-            stack = tile.tankFuel.transferStackToTank(this, stack);
-            if (!ItemStack.areItemStacksEqual(stack, original)) {
-                slot.putStack(stack);
-                detectAndSendChanges();
-                return ItemStack.EMPTY;
-            }
-            stack = tile.tankCoolant.transferStackToTank(this, stack);
-            if (!ItemStack.areItemStacksEqual(stack, original)) {
-                slot.putStack(stack);
-                detectAndSendChanges();
-                return ItemStack.EMPTY;
-            }
-            stack = tile.tankResidue.transferStackToTank(this, stack);
-            if (!ItemStack.areItemStacksEqual(stack, original)) {
-                slot.putStack(stack);
-                detectAndSendChanges();
-                return ItemStack.EMPTY;
-            }
-        }
-
-        return super.transferStackInSlot(player, index);
+    @Override public ItemStack quickMove(PlayerEntity player, int index) {
+        if (player.getWorld().isClient || !canUse(player) || index < 0 || index >= slots.size()) return ItemStack.EMPTY;
+        var slot = slots.get(index);
+        if (slot.inventory == player.getInventory() && (tile.tankFuel.interactInventorySlot(this, slot)
+            || tile.tankCoolant.interactInventorySlot(this, slot) || tile.tankResidue.interactInventorySlot(this, slot))) sendContentUpdates();
+        return ItemStack.EMPTY;
     }
 }

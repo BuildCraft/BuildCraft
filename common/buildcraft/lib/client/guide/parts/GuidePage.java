@@ -18,7 +18,6 @@ import buildcraft.lib.client.guide.ref.GuideGroupManager;
 import buildcraft.lib.client.guide.ref.GuideGroupSet;
 import buildcraft.lib.client.guide.ref.GuideGroupSet.GroupDirection;
 import buildcraft.lib.misc.LocaleUtil;
-import buildcraft.lib.misc.StringUtilBC;
 
 public class GuidePage extends GuidePageBase {
     public final ImmutableList<GuidePart> parts;
@@ -28,7 +27,7 @@ public class GuidePage extends GuidePageBase {
 
     public GuidePage(GuiGuide gui, List<GuidePart> parts, PageValue<?> entry) {
         super(gui);
-        this.title = StringUtilBC.formatStringForWhite(entry.title);
+        this.title = entry.title;
         this.chapterContents = new GuideChapterContents(gui);
         this.entry = entry;
         List<GuidePart> from = parts;
@@ -126,7 +125,7 @@ public class GuidePage extends GuidePageBase {
             }
         }
         if (numPages == -1) {
-            numPages = part.newPage().page;
+            numPages = Math.max(1, part.newPage().page);
         }
     }
 

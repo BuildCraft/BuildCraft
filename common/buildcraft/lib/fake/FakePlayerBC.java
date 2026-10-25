@@ -8,18 +8,18 @@ package buildcraft.lib.fake;
 
 import com.mojang.authlib.GameProfile;
 
-import net.minecraft.tileentity.TileEntitySign;
-import net.minecraft.world.WorldServer;
+import net.minecraft.block.entity.SignBlockEntity;
+import net.minecraft.server.world.ServerWorld;
 
-import net.minecraftforge.common.util.FakePlayer;
+import net.fabricmc.fabric.api.entity.FakePlayer;
 
 public class FakePlayerBC extends FakePlayer {
-    public FakePlayerBC(WorldServer world, GameProfile name) {
+    public FakePlayerBC(ServerWorld world, GameProfile name) {
         super(world, name);
     }
 
     @Override
-    public void openEditSign(TileEntitySign signTile) {
-        // TODO: Put this in forge!
+    public void openEditSignScreen(SignBlockEntity signTile, boolean front) {
+        // Automated players have no client connection on which to open an editor.
     }
 }

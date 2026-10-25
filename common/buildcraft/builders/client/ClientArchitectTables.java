@@ -9,13 +9,13 @@ package buildcraft.builders.client;
 import java.util.HashMap;
 import java.util.Map;
 
-import net.minecraft.util.math.AxisAlignedBB;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.BlockPos;
 
 public class ClientArchitectTables {
     public static final int START_BOX_VALUE = 3;
     public static final int START_SCANNED_BLOCK_VALUE = 50;
-    public static final Map<AxisAlignedBB, Integer> BOXES = new HashMap<>();
+    public static final Map<Box, Integer> BOXES = new HashMap<>();
     public static final Map<BlockPos, Integer> SCANNED_BLOCKS = new HashMap<>();
 
     public static void tick() {
@@ -24,4 +24,5 @@ public class ClientArchitectTables {
         SCANNED_BLOCKS.entrySet().forEach(entry -> entry.setValue(entry.getValue() - 1));
         SCANNED_BLOCKS.values().removeIf(i -> i <= 0);
     }
+    public static void clear() { BOXES.clear(); SCANNED_BLOCKS.clear(); }
 }

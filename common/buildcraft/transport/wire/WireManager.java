@@ -2,8 +2,9 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
-
 package buildcraft.transport.wire;
 
 import java.io.IOException;
@@ -13,17 +14,20 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Objects;
 import java.util.Set;
 
-import net.minecraft.item.EnumDyeColor;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumFacing;
+// Yarn 1.20.1 renames:
+//   DyeColor → DyeColor   Direction → Direction   NbtCompound → NbtCompound
+//   BlockEntity   → BlockEntity   world.isClient → world.isClient   getTileEntity → getBlockEntity
+//   @Environment(EnvType.CLIENT) → @Environment(EnvType.CLIENT)   Side → EnvType   MessageContext → Object (stub)
+//   DyeColor.byId(i) → DyeColor.byId(i)   color.getId() → color.getId()
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
 
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.DyeColor;
+import net.minecraft.util.math.Direction;
 
 import buildcraft.api.transport.EnumWirePart;
 import buildcraft.api.transport.IWireManager;
@@ -31,12 +35,13 @@ import buildcraft.api.transport.pipe.IPipe;
 import buildcraft.api.transport.pipe.IPipeHolder;
 
 import buildcraft.lib.net.PacketBufferBC;
+import buildcraft.lib.tile.TileBC_Neptune.NetSide;
 
 public class WireManager implements IWireManager {
     private final IPipeHolder holder;
-    public final Map<EnumWirePart, EnumDyeColor> parts = new EnumMap<>(EnumWirePart.class);
+    public final Map<EnumWirePart, DyeColor> parts = new EnumMap<>(EnumWirePart.class);
     public final Set<EnumWirePart> poweredClient = EnumSet.noneOf(EnumWirePart.class);
-    public final Map<EnumWireBetween, EnumDyeColor> betweens = new EnumMap<>(EnumWireBetween.class);
+    public final Map<EnumWireBetween, DyeColor> betweens = new EnumMap<>(EnumWireBetween.class);
     public boolean initialised = false;
     // TODO: Wire connections to adjacent blocks
 
@@ -54,84 +59,59 @@ public class WireManager implements IWireManager {
     }
 
     public void invalidate() {
-        if (!holder.getPipeWorld().isRemote) {
-            removePartsFromSystem(parts.keySet());
-        }
+        if (holder.getPipeWorld() != null && !holder.getPipeWorld().isClient) getWireSystems().unregister(holder);
+        initialised = false;
     }
 
-    public void validate() {
-        if (!holder.getPipeWorld().isRemote) {
-            initialised = false;
-        }
-    }
+    public void validate() { initialised = false; }
 
     public void tick() {
-        if (!initialised) {
+        if (!initialised && holder.getPipeWorld() != null) {
             initialised = true;
-            if (!holder.getPipeWorld().isRemote) {
-                for (EnumWirePart part : parts.keySet()) {
-                    getWireSystems().buildAndAddWireSystem(new WireSystem.WireElement(holder.getPipePos(), part));
-                }
-            }
+            if (!holder.getPipeWorld().isClient) getWireSystems().register(holder);
             updateBetweens(false);
         }
     }
 
-    @Override
-    public boolean addPart(EnumWirePart part, EnumDyeColor colour) {
-        if (getColorOfPart(part) == null) {
-            parts.put(part, colour);
-            if (!holder.getPipeWorld().isRemote) {
-                getWireSystems().buildAndAddWireSystem(new WireSystem.WireElement(holder.getPipePos(), part));
-                holder.getPipeTile().markDirty();
-            }
-            updateBetweens(false);
-            return true;
-        } else {
-            return false;
-        }
-    }
-
-    @Override
-    public EnumDyeColor removePart(EnumWirePart part) {
-        EnumDyeColor color = getColorOfPart(part);
-        if (color == null) {
-            return null;
-        } else {
-            parts.remove(part);
-            if (!holder.getPipeWorld().isRemote) {
-                WireSystem.WireElement element = new WireSystem.WireElement(holder.getPipePos(), part);
-                WireSystem.getConnectedElementsOfElement(holder, element)
-                    .forEach(getWireSystems()::buildAndAddWireSystem);
-                getWireSystems().getWireSystemsWithElement(element).forEach(getWireSystems()::removeWireSystem);
-                holder.getPipeTile().markDirty();
-            }
-            updateBetweens(false);
-            return color;
-        }
-    }
-
-    public void removeParts(Collection<EnumWirePart> toRemove) {
-        toRemove.forEach(this.parts::remove);
-        if (!holder.getPipeWorld().isRemote) {
-            removePartsFromSystem(toRemove);
+    private void changed() {
+        if (holder.getPipeWorld() == null) return;
+        if (!holder.getPipeWorld().isClient) {
+            getWireSystems().register(holder);
+            getWireSystems().markStructureChanged();
+            holder.getPipeTile().markDirty();
+            holder.scheduleNetworkUpdate(IPipeHolder.PipeMessageReceiver.WIRES);
         }
         updateBetweens(false);
     }
 
-    private void removePartsFromSystem(Collection<EnumWirePart> toRemove) {
-        toRemove.stream().map(part -> new WireSystem.WireElement(holder.getPipePos(), part))
-            .flatMap(element -> WireSystem.getConnectedElementsOfElement(holder, element).stream()).distinct()
-            .forEach(getWireSystems()::buildAndAddWireSystem);
-        toRemove.stream().map(part -> new WireSystem.WireElement(holder.getPipePos(), part))
-            .flatMap(element -> getWireSystems().getWireSystemsWithElement(element).stream())
-            .forEach(getWireSystems()::removeWireSystem);
-        holder.getPipeTile().markDirty();
+    @Override public boolean addPart(EnumWirePart part, DyeColor colour) {
+        if (part == null || colour == null || parts.containsKey(part)) return false;
+        parts.put(part, colour); changed(); return true;
+    }
+    @Override public DyeColor removePart(EnumWirePart part) {
+        DyeColor color = parts.remove(part);
+        if (color != null) changed();
+        return color;
+    }
+    public void removeParts(Collection<EnumWirePart> toRemove) {
+        if (parts.keySet().removeAll(toRemove)) changed();
+    }
+
+    private final Set<EnumWirePart> lastPowered = EnumSet.noneOf(EnumWirePart.class);
+    public void syncPower() {
+        Set<EnumWirePart> powered = EnumSet.noneOf(EnumWirePart.class);
+        for (var part : parts.keySet()) if (isPowered(part)) powered.add(part);
+        if (!lastPowered.equals(powered)) {
+            lastPowered.clear(); lastPowered.addAll(powered);
+            holder.scheduleNetworkUpdate(IPipeHolder.PipeMessageReceiver.WIRES);
+        }
     }
 
     @Override
     public void updateBetweens(boolean recursive) {
+        var previous = new java.util.HashMap<>(betweens);
         betweens.clear();
+        if (holder.getPipeWorld() == null) return;
         parts.forEach((part, color) -> {
             for (EnumWireBetween between : EnumWireBetween.VALUES) {
                 EnumWirePart[] betweenParts = between.parts;
@@ -152,9 +132,15 @@ public class WireManager implements IWireManager {
             }
         });
 
+        if (!previous.equals(betweens)) {
+            if (holder.getPipeWorld().isClient) holder.scheduleRenderUpdate();
+            else holder.scheduleNetworkUpdate(IPipeHolder.PipeMessageReceiver.WIRES);
+        }
+
         if (!recursive) {
-            for (EnumFacing side : EnumFacing.VALUES) {
-                TileEntity tile = holder.getPipeWorld().getTileEntity(holder.getPipePos().offset(side));
+            for (Direction side : Direction.values()) {
+                BlockEntity tile = holder.getPipeWorld().isChunkLoaded(holder.getPipePos().offset(side))
+                    ? holder.getPipeWorld().getBlockEntity(holder.getPipePos().offset(side)) : null;
                 if (tile instanceof IPipeHolder) {
                     ((IPipeHolder) tile).getWireManager().updateBetweens(true);
                 }
@@ -163,18 +149,18 @@ public class WireManager implements IWireManager {
     }
 
     @Override
-    public EnumDyeColor getColorOfPart(EnumWirePart part) {
+    public DyeColor getColorOfPart(EnumWirePart part) {
         return parts.get(part);
     }
 
     @Override
-    public boolean hasPartOfColor(EnumDyeColor color) {
+    public boolean hasPartOfColor(DyeColor color) {
         return parts.values().contains(color);
     }
 
     @Override
     public boolean isPowered(EnumWirePart part) {
-        if (holder.getPipeWorld().isRemote) {
+        if (holder.getPipeWorld() == null || holder.getPipeWorld().isClient) {
             return poweredClient.contains(part);
         } else {
             WorldSavedDataWireSystems wireSystems = this.getWireSystems();
@@ -192,9 +178,9 @@ public class WireManager implements IWireManager {
     }
 
     @Override
-    public boolean isAnyPowered(EnumDyeColor color) {
+    public boolean isAnyPowered(DyeColor color) {
         if (!this.parts.isEmpty()) {
-            for (Map.Entry<EnumWirePart, EnumDyeColor> partColor : this.parts.entrySet()) {
+            for (Map.Entry<EnumWirePart, DyeColor> partColor : this.parts.entrySet()) {
                 if (partColor.getValue() == color && this.isPowered(partColor.getKey())) {
                     return true;
                 }
@@ -203,48 +189,54 @@ public class WireManager implements IWireManager {
         return false;
     }
 
-    public NBTTagCompound writeToNbt() {
-        NBTTagCompound nbt = new NBTTagCompound();
+    public NbtCompound writeToNbt() {
+        NbtCompound nbt = new NbtCompound();
         int[] wiresArray = new int[parts.size() * 2];
         int[] i = { 0 };
         parts.forEach((part, color) -> {
             wiresArray[i[0]] = part.ordinal();
-            wiresArray[i[0] + 1] = color.getMetadata();
+            wiresArray[i[0] + 1] = color.getId();
             i[0] += 2;
         });
-        nbt.setIntArray("parts", wiresArray);
+        nbt.putIntArray("parts", wiresArray);
         return nbt;
     }
 
-    public void readFromNbt(NBTTagCompound nbt) {
-        parts.clear();
+    public void readFromNbt(NbtCompound nbt) {
+        parts.clear(); poweredClient.clear(); lastPowered.clear(); initialised = false;
         int[] wiresArray = nbt.getIntArray("parts");
-        for (int i = 0; i < wiresArray.length; i += 2) {
-            parts.put(EnumWirePart.VALUES[wiresArray[i]], EnumDyeColor.byMetadata(wiresArray[i + 1]));
+        for (int i = 0; i + 1 < wiresArray.length; i += 2) {
+            int part = wiresArray[i], color = wiresArray[i+1];
+            if (part >= 0 && part < EnumWirePart.VALUES.length && color >= 0 && color < 16)
+                parts.put(EnumWirePart.VALUES[part], DyeColor.byId(color));
         }
+        if (holder.getPipeWorld() != null && !holder.getPipeWorld().isClient) getWireSystems().markStructureChanged();
     }
 
-    public void writePayload(PacketBufferBC buffer, Side side) {
-        if (side == Side.SERVER) {
-            buffer.writeInt(parts.size());
-            for (Entry<EnumWirePart, EnumDyeColor> entry : parts.entrySet()) {
-                buffer.writeEnumValue(entry.getKey());
-                buffer.writeEnumValue(entry.getValue());
-            }
+    public void writePayload(PacketBufferBC buffer, EnvType side) {
+        if (side != EnvType.SERVER) return;
+        buffer.writeByte(parts.size());
+        int powered = 0;
+        for (var entry : parts.entrySet()) {
+            buffer.writeByte(entry.getKey().ordinal() << 4 | entry.getValue().getId());
+            if (isPowered(entry.getKey())) powered |= 1 << entry.getKey().ordinal();
         }
+        buffer.writeByte(powered);
     }
 
-    @SideOnly(Side.CLIENT)
-    public void readPayload(PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
-        if (side == Side.CLIENT) {
-            parts.clear();
-            int count = buffer.readInt();
-            for (int i = 0; i < count; i++) {
-                EnumWirePart part = buffer.readEnumValue(EnumWirePart.class);
-                EnumDyeColor colour = buffer.readEnumValue(EnumDyeColor.class);
-                parts.put(part, colour);
-            }
-            updateBetweens(false);
+    public void readPayload(PacketBufferBC buffer, EnvType side, Object ctx) throws IOException {
+        if (side != EnvType.CLIENT) return;
+        var received = new EnumMap<EnumWirePart,DyeColor>(EnumWirePart.class);
+        int count = buffer.readUnsignedByte();
+        if (count > 8) throw new IOException("Too many pipe wires");
+        for (int i = 0; i < count; i++) {
+            int packed = buffer.readUnsignedByte(), ordinal = packed >> 4;
+            if (ordinal >= 8 || received.put(EnumWirePart.VALUES[ordinal],DyeColor.byId(packed & 15)) != null)
+                throw new IOException("Invalid or duplicate pipe wire part");
         }
+        int powered = buffer.readUnsignedByte();
+        parts.clear(); parts.putAll(received); poweredClient.clear();
+        for (var part : parts.keySet()) if ((powered & 1 << part.ordinal()) != 0) poweredClient.add(part);
+        updateBetweens(false);
     }
 }

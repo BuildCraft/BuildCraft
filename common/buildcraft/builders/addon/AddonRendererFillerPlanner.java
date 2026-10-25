@@ -1,95 +1,47 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0
+ * Remake by FelixMantra */
 package buildcraft.builders.addon;
 
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.List;
-import java.util.stream.Collectors;
-import java.util.stream.StreamSupport;
-
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.BufferBuilder;
-import net.minecraft.client.renderer.texture.TextureAtlasSprite;
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.util.math.AxisAlignedBB;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Vec3d;
-
-import net.minecraftforge.client.model.ModelLoader;
-
+import java.util.*;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.render.BufferBuilder;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.util.math.*;
+import buildcraft.builders.snapshot.Template;
+import buildcraft.core.client.render.VolumeRender;
 import buildcraft.core.marker.volume.IFastAddonRenderer;
+import buildcraft.lib.client.render.DetachedRenderer;
 
+/** Exposed preview faces are cached; internal faces do not multiply work for solid large plans. */
 public class AddonRendererFillerPlanner implements IFastAddonRenderer<AddonFillerPlanner> {
-    @Override
-    public void renderAddonFast(AddonFillerPlanner addon, EntityPlayer player, float partialTicks, BufferBuilder vb) {
-        if (addon.buildingInfo == null) {
-            return;
+    private record Face(BlockPos pos,Direction side){}
+    private record Mesh(Template.BuildingInfo info,long time,int chunkX,int chunkZ,int range,List<Face> faces){}
+    private static final Map<AddonFillerPlanner,Mesh> CACHE=new WeakHashMap<>();
+    @Override public void renderAddonFast(AddonFillerPlanner addon,PlayerEntity player,float delta,BufferBuilder ignored){
+        var info=addon.buildingInfo;if(info==null)return;
+        var client=MinecraftClient.getInstance();int range=client.options.getViewDistance().getValue()*16;
+        int chunkX=player.getBlockX()>>4,chunkZ=player.getBlockZ()>>4;long time=player.getWorld().getTime()/5;
+        var mesh=CACHE.get(addon);
+        if(mesh==null||mesh.info!=info||mesh.time!=time||mesh.chunkX!=chunkX||mesh.chunkZ!=chunkZ||mesh.range!=range){
+            var plan=info.getSnapshot();var air=new BitSet(plan.getDataSize());
+            for(int i=plan.data.nextSetBit(0);i>=0;i=plan.data.nextSetBit(i+1)){
+                var at=info.toWorld(plan.indexToPos(i));
+                if(Math.abs(at.getX()-player.getBlockX())<=range&&Math.abs(at.getZ()-player.getBlockZ())<=range&&player.getWorld().isChunkLoaded(at)&&player.getWorld().isAir(at))air.set(i);
+            }
+            List<Face> faces=new ArrayList<>();
+            for(int i=air.nextSetBit(0);i>=0;i=air.nextSetBit(i+1)){
+                var local=plan.indexToPos(i);var at=info.toWorld(local);
+                for(var side:Direction.values()){
+                    var neighbour=local.offset(side);
+                    boolean inside=neighbour.getX()>=0&&neighbour.getY()>=0&&neighbour.getZ()>=0&&neighbour.getX()<plan.size.getX()&&neighbour.getY()<plan.size.getY()&&neighbour.getZ()<plan.size.getZ();
+                    if(!inside||!air.get(plan.posToIndex(neighbour)))faces.add(new Face(at,side));
+                }
+            }
+            mesh=new Mesh(info,time,chunkX,chunkZ,range,List.copyOf(faces));CACHE.put(addon,mesh);
         }
-        Minecraft.getMinecraft().mcProfiler.startSection("filler_planner");
-
-        Minecraft.getMinecraft().mcProfiler.startSection("iter");
-        List<BlockPos> list = StreamSupport.stream(
-            BlockPos.getAllInBoxMutable(addon.buildingInfo.box.min(), addon.buildingInfo.box.max()).spliterator(),
-            false
-        )
-            .filter(blockPos ->
-                addon.buildingInfo.getSnapshot().data.get(
-                    addon.buildingInfo.getSnapshot().posToIndex(
-                        addon.buildingInfo.fromWorld(blockPos)
-                    )
-                )
-            )
-            .filter(player.world::isAirBlock)
-            .map(BlockPos.MutableBlockPos::toImmutable)
-            .collect(Collectors.toCollection(ArrayList::new));
-        Minecraft.getMinecraft().mcProfiler.endSection();
-
-        Minecraft.getMinecraft().mcProfiler.startSection("sort");
-        list.sort(Comparator.<BlockPos>comparingDouble(p -> player.getPositionVector().squareDistanceTo(new Vec3d(p))).reversed());
-        Minecraft.getMinecraft().mcProfiler.endSection();
-
-        Minecraft.getMinecraft().mcProfiler.startSection("render");
-        for (BlockPos p : list) {
-            AxisAlignedBB bb = new AxisAlignedBB(p, p.add(1, 1, 1)).grow(-0.1);
-            TextureAtlasSprite s = ModelLoader.White.INSTANCE;
-
-            vb.pos(bb.minX, bb.maxY, bb.minZ).color(204, 204, 204, 127).tex(s.getMinU(), s.getMinV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.maxX, bb.maxY, bb.minZ).color(204, 204, 204, 127).tex(s.getMinU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.maxX, bb.minY, bb.minZ).color(204, 204, 204, 127).tex(s.getMaxU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.minX, bb.minY, bb.minZ).color(204, 204, 204, 127).tex(s.getMaxU(), s.getMinV()).lightmap(240, 0).endVertex();
-
-            vb.pos(bb.minX, bb.minY, bb.maxZ).color(204, 204, 204, 127).tex(s.getMinU(), s.getMinV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.maxX, bb.minY, bb.maxZ).color(204, 204, 204, 127).tex(s.getMinU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.maxX, bb.maxY, bb.maxZ).color(204, 204, 204, 127).tex(s.getMaxU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.minX, bb.maxY, bb.maxZ).color(204, 204, 204, 127).tex(s.getMaxU(), s.getMinV()).lightmap(240, 0).endVertex();
-
-            vb.pos(bb.minX, bb.minY, bb.minZ).color(127, 127, 127, 127).tex(s.getMinU(), s.getMinV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.maxX, bb.minY, bb.minZ).color(127, 127, 127, 127).tex(s.getMinU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.maxX, bb.minY, bb.maxZ).color(127, 127, 127, 127).tex(s.getMaxU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.minX, bb.minY, bb.maxZ).color(127, 127, 127, 127).tex(s.getMaxU(), s.getMinV()).lightmap(240, 0).endVertex();
-
-            vb.pos(bb.minX, bb.maxY, bb.maxZ).color(255, 255, 255, 127).tex(s.getMinU(), s.getMinV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.maxX, bb.maxY, bb.maxZ).color(255, 255, 255, 127).tex(s.getMinU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.maxX, bb.maxY, bb.minZ).color(255, 255, 255, 127).tex(s.getMaxU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.minX, bb.maxY, bb.minZ).color(255, 255, 255, 127).tex(s.getMaxU(), s.getMinV()).lightmap(240, 0).endVertex();
-
-            vb.pos(bb.minX, bb.minY, bb.maxZ).color(153, 153, 153, 127).tex(s.getMinU(), s.getMinV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.minX, bb.maxY, bb.maxZ).color(153, 153, 153, 127).tex(s.getMinU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.minX, bb.maxY, bb.minZ).color(153, 153, 153, 127).tex(s.getMaxU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.minX, bb.minY, bb.minZ).color(153, 153, 153, 127).tex(s.getMaxU(), s.getMinV()).lightmap(240, 0).endVertex();
-
-            vb.pos(bb.maxX, bb.minY, bb.minZ).color(153, 153, 153, 127).tex(s.getMinU(), s.getMinV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.maxX, bb.maxY, bb.minZ).color(153, 153, 153, 127).tex(s.getMinU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.maxX, bb.maxY, bb.maxZ).color(153, 153, 153, 127).tex(s.getMaxU(), s.getMaxV()).lightmap(240, 0).endVertex();
-            vb.pos(bb.maxX, bb.minY, bb.maxZ).color(153, 153, 153, 127).tex(s.getMaxU(), s.getMinV()).lightmap(240, 0).endVertex();
-        }
-        Minecraft.getMinecraft().mcProfiler.endSection();
-
-        Minecraft.getMinecraft().mcProfiler.endSection();
+        var camera=DetachedRenderer.context().camera().getPos();
+        var faces=new ArrayList<>(mesh.faces);faces.sort(Comparator.<Face>comparingDouble(face->camera.squaredDistanceTo(Vec3d.ofCenter(face.pos))).reversed());
+        var sprite=VolumeRender.white();var frustum=DetachedRenderer.context().frustum();
+        for(var face:faces){var bounds=new Box(face.pos).expand(-.025);if(frustum==null||frustum.isVisible(bounds))VolumeRender.face(bounds,face.side,sprite,.45f);}
     }
 }

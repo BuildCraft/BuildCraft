@@ -10,12 +10,9 @@ import java.util.Collection;
 
 import javax.annotation.Nonnull;
 
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumFacing;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.util.math.Direction;
 
-import net.minecraftforge.fluids.capability.IFluidHandler;
-import net.minecraftforge.fluids.capability.IFluidTankProperties;
-import net.minecraftforge.items.IItemHandler;
 
 import buildcraft.api.statements.IStatementContainer;
 import buildcraft.api.statements.ITriggerExternal;
@@ -25,7 +22,6 @@ import buildcraft.api.statements.ITriggerProvider;
 import buildcraft.api.statements.containers.IRedstoneStatementContainer;
 import buildcraft.api.tiles.TilesAPI;
 
-import buildcraft.lib.misc.CapUtil;
 
 import buildcraft.core.BCCoreStatements;
 
@@ -48,10 +44,10 @@ public enum CoreTriggerProvider implements ITriggerProvider {
 
     @Override
     public void addInternalSidedTriggers(Collection<ITriggerInternalSided> res, IStatementContainer container,
-        @Nonnull EnumFacing side) {}
+        @Nonnull Direction side) {}
 
     @Override
-    public void addExternalTriggers(Collection<ITriggerExternal> res, @Nonnull EnumFacing side, TileEntity tile) {
+    public void addExternalTriggers(Collection<ITriggerExternal> res, @Nonnull Direction side, BlockEntity tile) {
 
         if (TriggerPower.isTriggeringTile(tile, side.getOpposite())) {
             res.add(BCCoreStatements.TRIGGER_POWER_HIGH);
@@ -67,8 +63,7 @@ public enum CoreTriggerProvider implements ITriggerProvider {
         }
 
         if (!blockInventoryTriggers) {
-            IItemHandler itemHandler = tile.getCapability(CapUtil.CAP_ITEMS, side.getOpposite());
-            if (itemHandler != null) {
+            if (StorageTriggerUtil.hasViews(StorageTriggerUtil.items(tile, side))) {
                 res.add(BCCoreStatements.TRIGGER_INVENTORY_EMPTY);
                 res.add(BCCoreStatements.TRIGGER_INVENTORY_SPACE);
                 res.add(BCCoreStatements.TRIGGER_INVENTORY_CONTAINS);
@@ -80,23 +75,18 @@ public enum CoreTriggerProvider implements ITriggerProvider {
         }
 
         if (!blockFluidHandlerTriggers) {
-            IFluidHandler fluidHandler = tile.getCapability(CapUtil.CAP_FLUIDS, side.getOpposite());
-            if (fluidHandler != null) {
-
-                IFluidTankProperties[] liquids = fluidHandler.getTankProperties();
-                if (liquids != null && liquids.length > 0) {
-                    res.add(BCCoreStatements.TRIGGER_FLUID_EMPTY);
-                    res.add(BCCoreStatements.TRIGGER_FLUID_SPACE);
-                    res.add(BCCoreStatements.TRIGGER_FLUID_CONTAINS);
-                    res.add(BCCoreStatements.TRIGGER_FLUID_FULL);
-                    res.add(BCCoreStatements.TRIGGER_FLUID_BELOW_25);
-                    res.add(BCCoreStatements.TRIGGER_FLUID_BELOW_50);
-                    res.add(BCCoreStatements.TRIGGER_FLUID_BELOW_75);
-                }
+            if (StorageTriggerUtil.hasViews(StorageTriggerUtil.fluids(tile, side))) {
+                res.add(BCCoreStatements.TRIGGER_FLUID_EMPTY);
+                res.add(BCCoreStatements.TRIGGER_FLUID_SPACE);
+                res.add(BCCoreStatements.TRIGGER_FLUID_CONTAINS);
+                res.add(BCCoreStatements.TRIGGER_FLUID_FULL);
+                res.add(BCCoreStatements.TRIGGER_FLUID_BELOW_25);
+                res.add(BCCoreStatements.TRIGGER_FLUID_BELOW_50);
+                res.add(BCCoreStatements.TRIGGER_FLUID_BELOW_75);
             }
         }
 
-        if (tile.hasCapability(TilesAPI.CAP_HAS_WORK, null)) {
+        if (TilesAPI.find(TilesAPI.HAS_WORK, tile, side.getOpposite()) != null) {
             res.add(BCCoreStatements.TRIGGER_MACHINE_ACTIVE);
             res.add(BCCoreStatements.TRIGGER_MACHINE_INACTIVE);
         }

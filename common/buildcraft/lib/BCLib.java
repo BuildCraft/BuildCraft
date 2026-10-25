@@ -6,7 +6,6 @@ package buildcraft.lib;
 
 import java.util.function.Consumer;
 
-import net.minecraftforge.common.ForgeChunkManager;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.fml.common.Loader;
 import net.minecraftforge.fml.common.Mod;
@@ -102,20 +101,20 @@ public class BCLib {
         ExpressionCompat.setup();
 
         BCLibRegistries.fmlPreInit();
-        BCLibProxy.getProxy().fmlPreInit();
+        // STUB(R.Chen): BCLibProxy.fmlPreInit() removed — Fabric lifecycle via BCLibInitializer
         BCLibItems.fmlPreInit();
 
-        BuildCraftObjectCaches.fmlPreInit();
-        NetworkRegistry.INSTANCE.registerGuiHandler(INSTANCE, BCLibProxy.getProxy());
+        // STUB(R.Chen): BuildCraftObjectCaches.fmlPreInit() removed
+        // STUB(R.Chen): NetworkRegistry.registerGuiHandler removed — use Fabric ExtendedScreenHandlerType
 
-        MinecraftForge.EVENT_BUS.register(BCLibEventDist.class);
-        MinecraftForge.EVENT_BUS.register(MigrationManager.INSTANCE);
-        MinecraftForge.EVENT_BUS.register(FluidManager.class);
+        // STUB(R.Chen): MinecraftForge.EVENT_BUS.register(BCLibEventDist.class);
+        // STUB(R.Chen): MinecraftForge.EVENT_BUS.register(MigrationManager.INSTANCE);
+        // STUB(R.Chen): MinecraftForge.EVENT_BUS.register(FluidManager.class);
 
-        // Set max chunk limit for quarries: 1 chunk for quarry itself and 5 * 5 chunks square for working area
-        ForgeChunkManager.getConfig().get(MODID, "maximumChunksPerTicket", 26);
-        ForgeChunkManager.syncConfigDefaults();
-        ForgeChunkManager.setForcedChunkLoadingCallback(BCLib.INSTANCE, ChunkLoaderManager::rebindTickets);
+        // STUB(R.Chen): ForgeChunkManager replaced by ChunkLoaderManager (Fabric forced chunks)
+        // ForgeChunkManager.getConfig().get(MODID, "maximumChunksPerTicket", 26);
+        // ForgeChunkManager.syncConfigDefaults();
+        // ForgeChunkManager.setForcedChunkLoadingCallback(BCLib.INSTANCE, ChunkLoaderManager::rebindTickets);
     }
 
     public static Error throwBadClass(Error e, Class<?> cls) throws Error {
@@ -126,12 +125,12 @@ public class BCLib {
 
     @Mod.EventHandler
     public static void init(FMLInitializationEvent evt) {
-        BCLibProxy.getProxy().fmlInit();
+        // STUB(R.Chen): BCLibProxy.fmlInit() removed
 
         BCLibRegistries.fmlInit();
         VanillaListHandlers.fmlInit();
         VanillaPaintHandlers.fmlInit();
-        VanillaRotationHandlers.fmlInit();
+        // STUB(R.Chen): VanillaRotationHandlers.fmlInit() removed
 
         RegistrationHelper.registerOredictEntries();
     }
@@ -139,26 +138,13 @@ public class BCLib {
     @Mod.EventHandler
     public static void postInit(FMLPostInitializationEvent evt) {
         ReloadableRegistryManager.loadAll();
-        BCLibProxy.getProxy().fmlPostInit();
-        BuildCraftObjectCaches.fmlPostInit();
+        // STUB(R.Chen): BCLibProxy.fmlPostInit(), BuildCraftObjectCaches.fmlPostInit() removed
         VanillaListHandlers.fmlPostInit();
         MarkerCache.postInit();
-        MessageManager.fmlPostInit();
+        // STUB(R.Chen): MessageManager.fmlPostInit() removed
     }
 
-    @Mod.EventHandler
-    public static void serverStarting(FMLServerStartingEvent event) {
-        event.registerServerCommand(new CommandBuildCraft());
-    }
-
-    static {
-        startBatch();
-        registerTag("item.guide").reg("guide").locale("buildcraft.guide").model("guide").tab("vanilla.misc");
-        registerTag("item.guide.note").reg("guide_note").locale("buildcraft.guide_note").model("guide_note")
-            .tab("vanilla.misc");
-        registerTag("item.debugger").reg("debugger").locale("debugger").model("debugger").tab("vanilla.misc");
-        endBatch(TagManager.prependTags("buildcraftlib:", EnumTagType.REGISTRY_NAME, EnumTagType.MODEL_LOCATION));
-    }
+    static { BCLibTags.register(); }
 
     private static TagEntry registerTag(String id) {
         return TagManager.registerTag(id);

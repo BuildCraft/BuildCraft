@@ -1,387 +1,133 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.builders.snapshot;
 
-import java.io.IOException;
+import buildcraft.api.schematics.ISchematicBlock;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.item.ItemStack;
+import net.fabricmc.fabric.api.transfer.v1.item.ItemVariant;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
-import java.util.Collections;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
-import java.util.Optional;
-import java.util.function.Supplier;
-import java.util.stream.Collectors;
-import java.util.stream.IntStream;
-import java.util.stream.Stream;
 
-import org.apache.commons.lang3.tuple.Pair;
-
-import net.minecraft.entity.Entity;
-import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Vec3d;
-
-import net.minecraftforge.fluids.FluidStack;
-import net.minecraftforge.fluids.FluidUtil;
-
-import buildcraft.api.schematics.ISchematicBlock;
-import buildcraft.api.schematics.ISchematicEntity;
-import buildcraft.api.schematics.SchematicEntityContext;
-
-import buildcraft.lib.misc.FluidUtilBC;
-import buildcraft.lib.misc.StackUtil;
-import buildcraft.lib.net.PacketBufferBC;
-
+/** Server-side blueprint execution using the same bounded work queue as the filler. */
 public class BlueprintBuilder extends SnapshotBuilder<ITileForBlueprintBuilder> {
-    private static final double MAX_ENTITY_DISTANCE = 0.1D;
-    private static final String FLUID_STACK_KEY = "BuilderFluidStack";
+    public record Material(ItemStack stack, long count) {}
+    private final Map<ItemVariant, Long> remainingItems = new LinkedHashMap<>();
+    private boolean[] needed = new boolean[0];
+    private final BlueprintEntities entityWork=new BlueprintEntities(this);
+    public BlueprintBuilder(ITileForBlueprintBuilder tile) { super(tile); }
+    @Override protected Blueprint.BuildingInfo getBuildingInfo() { return tile.getBlueprintBuildingInfo(); }
 
-    private List<ItemStack>[] remainingDisplayRequiredBlocks;
-    private List<ItemStack> remainingDisplayRequiredBlocksConcat = Collections.emptyList();
-    public List<ItemStack> remainingDisplayRequired = new ArrayList<>();
-    private final Map<Pair<List<ItemStack>, List<FluidStack>>, Optional<List<ItemStack>>> extractRequiredCache =
-        new HashMap<>();
-
-    public BlueprintBuilder(ITileForBlueprintBuilder tile) {
-        super(tile);
+    private int index(BlockPos pos) {
+        return getBuildingInfo().getSnapshot().posToIndex(getBuildingInfo().fromWorld(pos));
     }
-
-    private ISchematicBlock getSchematicBlock(BlockPos blockPos) {
-        return getBuildingInfo().box.contains(blockPos)
-            ?
-            getBuildingInfo().rotatedPalette.get(
-                getBuildingInfo().getSnapshot().data[getBuildingInfo().getSnapshot().posToIndex(
-                    getBuildingInfo().fromWorld(blockPos)
-                )]
-            )
-            : null;
+    private ISchematicBlock schematic(BlockPos pos) {
+        var info = getBuildingInfo();
+        return info == null || !info.box.contains(pos) ? null
+            : info.rotatedPalette.get(info.getSnapshot().data[index(pos)]);
     }
-
-    @Override
-    protected boolean isAir(BlockPos blockPos) {
-        // noinspection ConstantConditions
-        return getSchematicBlock(blockPos) == null || getSchematicBlock(blockPos).isAir();
+    @Override protected boolean isAir(BlockPos pos) {
+        var schematic = schematic(pos);
+        return schematic == null || schematic.isAir();
     }
-
-    @Override
-    protected Blueprint.BuildingInfo getBuildingInfo() {
-        return tile.getBlueprintBuildingInfo();
+    @Override protected boolean isBlockCorrect(BlockPos pos) {
+        var schematic = schematic(pos);
+        return schematic != null && schematic.isBuilt(workWorld(), pos);
     }
-
-    @Override
-    public void updateSnapshot() {
-        super.updateSnapshot();
-        // noinspection unchecked
-        remainingDisplayRequiredBlocks = (List<ItemStack>[]) new List<?>[getBuildingInfo().getSnapshot().getDataSize()];
-        Arrays.fill(remainingDisplayRequiredBlocks, Collections.emptyList());
+    @Override protected boolean canPlace(BlockPos pos) {
+        var schematic = schematic(pos);
+        return schematic != null && !schematic.isAir() && schematic.canBuild(workWorld(), pos);
     }
-
-    @Override
-    public void resourcesChanged() {
-        super.resourcesChanged();
-        extractRequiredCache.clear();
-    }
-
-    @Override
-    public void cancel() {
-        super.cancel();
-        remainingDisplayRequiredBlocks = null;
-    }
-
-    private Stream<ItemStack> getDisplayRequired(List<ItemStack> requiredItems, List<FluidStack> requiredFluids) {
-        return Stream.concat(
-            requiredItems == null ? Stream.empty() : requiredItems.stream(),
-            requiredFluids == null ? Stream.empty() : requiredFluids.stream()
-                .map(FluidUtil::getFilledBucket)
-        );
-    }
-
-    private Optional<List<ItemStack>> tryExtractRequired(List<ItemStack> requiredItems,
-                                                         List<FluidStack> requiredFluids,
-                                                         boolean simulate) {
-        Supplier<Optional<List<ItemStack>>> function = () ->
-            (
-                StackUtil.mergeSameItems(requiredItems).stream()
-                    .noneMatch(stack ->
-                        tile.getInvResources().extract(
-                            extracted -> StackUtil.canMerge(stack, extracted),
-                            stack.getCount(),
-                            stack.getCount(),
-                            true
-                        ).isEmpty()
-                    ) &&
-                    FluidUtilBC.mergeSameFluids(requiredFluids).stream()
-                        .allMatch(stack ->
-                            FluidUtilBC.areFluidStackEqual(stack, tile.getTankManager().drain(stack, false))
-                        )
-            )
-                ?
-                Optional.of(
-                    StackUtil.mergeSameItems(
-                        Stream.concat(
-                            requiredItems.stream()
-                                .map(stack ->
-                                    tile.getInvResources().extract(
-                                        extracted -> StackUtil.canMerge(stack, extracted),
-                                        stack.getCount(),
-                                        stack.getCount(),
-                                        simulate
-                                    )
-                                ),
-                            FluidUtilBC.mergeSameFluids(requiredFluids).stream()
-                                .map(fluidStack -> tile.getTankManager().drain(fluidStack, !simulate))
-                                .map(fluidStack -> {
-                                    ItemStack stack = FluidUtil.getFilledBucket(fluidStack);
-                                    if (!stack.hasTagCompound()) {
-                                        stack.setTagCompound(new NBTTagCompound());
-                                    }
-                                    // noinspection ConstantConditions
-                                    stack.getTagCompound().setTag(
-                                        FLUID_STACK_KEY,
-                                        fluidStack.writeToNBT(new NBTTagCompound())
-                                    );
-                                    return stack;
-                                })
-                        ).collect(Collectors.toList())
-                    )
-                )
-                : Optional.empty();
-        if (!simulate) {
-            return function.get();
+    @Override protected boolean isReadyToPlace(BlockPos pos) {
+        var schematic = schematic(pos);
+        if (schematic == null) return false;
+        for (BlockPos offset : schematic.getRequiredBlockOffsets()) {
+            BlockPos required = pos.add(offset);
+            if (!workWorld().isInBuildLimit(required) || !workWorld().isChunkLoaded(required)) return false;
+            var dependency = schematic(required);
+            if (dependency != null && !dependency.isBuilt(workWorld(), required)) return false;
         }
-        return extractRequiredCache.computeIfAbsent(
-            Pair.of(requiredItems, requiredFluids),
-            pair -> function.get()
-        );
+        return schematic.isReadyToBuild(workWorld(), pos);
     }
-
-    @Override
-    protected boolean canPlace(BlockPos blockPos) {
-        // noinspection ConstantConditions
-        return !isAir(blockPos) && getSchematicBlock(blockPos).canBuild(tile.getWorldBC(), blockPos);
+    @Override protected boolean hasEnoughToPlaceItems(BlockPos pos) {
+        var info = getBuildingInfo();
+        int index = index(pos);
+        return BlueprintMaterials.available(tile.getResourceStorage(), tile.getTankManager(),
+            info.toPlaceRequiredItems[index], info.toPlaceRequiredFluids[index]);
     }
-
-    @Override
-    protected boolean isReadyToPlace(BlockPos blockPos) {
-        // noinspection ConstantConditions
-        return getSchematicBlock(blockPos).getRequiredBlockOffsets().stream()
-            .map(blockPos::add)
-            .allMatch(pos -> getSchematicBlock(pos) == null || checkResults[posToIndex(pos)] == CHECK_RESULT_CORRECT) &&
-            getSchematicBlock(blockPos).isReadyToBuild(tile.getWorldBC(), blockPos);
+    @Override protected boolean executePlacement(BlockPos pos) {
+        var info = getBuildingInfo();
+        int index = index(pos);
+        return BlueprintMaterials.place(tile.getResourceStorage(), tile.getTankManager(),
+            info.toPlaceRequiredItems[index], info.toPlaceRequiredFluids[index],
+            () -> {
+                if (!(workWorld() instanceof net.minecraft.server.world.ServerWorld world)
+                    || !canPlace(pos) || !isReadyToPlace(pos)) return false;
+                var player=buildcraft.lib.misc.FakePlayerProvider.INSTANCE.getFakePlayer(world,workOwner(),workOrigin());
+                if (!world.canPlayerModifyAt(player,pos)) return false;
+                var before=world.getBlockState(pos);
+                var held=player.getMainHandStack();
+                var required=info.toPlaceRequiredItems[index];
+                var hand=required==null || required.isEmpty()?ItemStack.EMPTY:required.get(0).copy();
+                if (!hand.isEmpty()) hand.setCount(1);
+                player.setStackInHand(net.minecraft.util.Hand.MAIN_HAND,hand);
+                try {
+                    var hit=new net.minecraft.util.hit.BlockHitResult(net.minecraft.util.math.Vec3d.ofBottomCenter(pos),
+                        net.minecraft.util.math.Direction.UP,pos,false);
+                    var result=net.fabricmc.fabric.api.event.player.UseBlockCallback.EVENT.invoker().interact(player,world,net.minecraft.util.Hand.MAIN_HAND,hit);
+                    if (result==net.minecraft.util.ActionResult.FAIL) return false;
+                    if (getBuildingInfo()!=info || !tile.isBlueprintWorkValid() || !world.isChunkLoaded(pos) || !world.canPlayerModifyAt(player,pos)) return false;
+                    if (result.isAccepted()) return schematic(pos).isBuilt(world,pos);
+                    return world.getBlockState(pos)==before && canPlace(pos) && isReadyToPlace(pos) && schematic(pos).build(world,pos);
+                } finally {player.setStackInHand(net.minecraft.util.Hand.MAIN_HAND,held);}
+            });
     }
-
-    @Override
-    protected boolean hasEnoughToPlaceItems(BlockPos blockPos) {
-        return tryExtractRequired(
-            getBuildingInfo().toPlaceRequiredItems[posToIndex(blockPos)],
-            getBuildingInfo().toPlaceRequiredFluids[posToIndex(blockPos)],
-            true
-        ).isPresent();
+    @Override public ItemStack previewItem(BlockPos pos) {
+        var info=getBuildingInfo();
+        if (info==null || !info.box.contains(pos)) return ItemStack.EMPTY;
+        var required=info.toPlaceRequiredItems[index(pos)];
+        return required==null?ItemStack.EMPTY:required.stream().filter(stack -> !stack.isEmpty())
+            .findFirst().map(stack -> new ItemStack(stack.getItem())).orElse(ItemStack.EMPTY);
     }
-
-    @Override
-    protected List<ItemStack> getToPlaceItems(BlockPos blockPos) {
-        return tryExtractRequired(
-            getBuildingInfo().toPlaceRequiredItems[posToIndex(blockPos)],
-            getBuildingInfo().toPlaceRequiredFluids[posToIndex(blockPos)],
-            false
-        ).orElse(null);
+    @Override protected boolean additionalWorkFinished() {
+        return entityWork.isFinished();
     }
-
-    @Override
-    protected void cancelPlaceTask(PlaceTask placeTask) {
-        super.cancelPlaceTask(placeTask);
-        // noinspection ConstantConditions
-        placeTask.items.stream()
-            .filter(stack -> !stack.hasTagCompound() || !stack.getTagCompound().hasKey(FLUID_STACK_KEY))
-            .forEach(stack -> tile.getInvResources().insert(stack, false, false));
-        // noinspection ConstantConditions
-        placeTask.items.stream()
-            .filter(stack -> stack.hasTagCompound() && stack.getTagCompound().hasKey(FLUID_STACK_KEY))
-            .map(stack -> Pair.of(stack.getCount(), stack.getTagCompound().getCompoundTag(FLUID_STACK_KEY)))
-            .map(countNbt -> {
-                FluidStack fluidStack = FluidStack.loadFluidStackFromNBT(countNbt.getRight());
-                if (fluidStack != null) {
-                    fluidStack.amount *= countNbt.getLeft();
-                }
-                return fluidStack;
-            })
-            .forEach(fluidStack -> tile.getTankManager().fill(fluidStack, true));
+    @Override protected void tickAdditionalWork(boolean blocksFinished){entityWork.tick(blocksFinished);}
+    public int pendingEntities() { return entityWork.pending(); }
+    @Override protected void workReset() {
+        entityWork.reset();
+        remainingItems.clear();
+        needed = new boolean[workSize()];
+        Arrays.fill(needed, true);
+        for (int i = 0; i < needed.length; i++) changeMaterials(i, 1);
     }
-
-    @Override
-    protected boolean isBlockCorrect(BlockPos blockPos) {
-        // noinspection ConstantConditions
-        return getBuildingInfo() != null &&
-            getSchematicBlock(blockPos) != null &&
-            getSchematicBlock(blockPos).isBuilt(tile.getWorldBC(), blockPos);
+    @Override protected void workStateChanged(int index, boolean correct) {
+        if (needed[index] == !correct) return;
+        needed[index] = !correct;
+        changeMaterials(index, correct ? -1 : 1);
     }
-
-    @Override
-    protected boolean doPlaceTask(PlaceTask placeTask) {
-        // noinspection ConstantConditions
-        return getBuildingInfo() != null &&
-            getSchematicBlock(placeTask.pos) != null &&
-            getSchematicBlock(placeTask.pos).build(tile.getWorldBC(), placeTask.pos);
-    }
-
-    @Override
-    public boolean tick() {
-        if (tile.getWorldBC().isRemote) {
-            return super.tick();
-        }
-        tile.getWorldBC().profiler.startSection("entitiesWithinBox");
-        List<Entity> entitiesWithinBox = tile.getWorldBC().getEntitiesWithinAABB(
-            Entity.class,
-            getBuildingInfo().box.getBoundingBox(),
-            Objects::nonNull
-        );
-        tile.getWorldBC().profiler.endSection();
-        tile.getWorldBC().profiler.startSection("toSpawn");
-        List<ISchematicEntity> toSpawn = getBuildingInfo().entities.stream()
-            .filter(schematicEntity ->
-                entitiesWithinBox.stream()
-                    .map(Entity::getPositionVector)
-                    .map(schematicEntity.getPos().add(new Vec3d(getBuildingInfo().offsetPos))::distanceTo)
-                    .noneMatch(distance -> distance < MAX_ENTITY_DISTANCE)
-            )
-            .collect(Collectors.toList());
-        tile.getWorldBC().profiler.endSection();
-        // Compute needed stacks
-        tile.getWorldBC().profiler.startSection("remainingDisplayRequired");
-        remainingDisplayRequired.clear();
-        remainingDisplayRequired.addAll(StackUtil.mergeSameItems(
-            Stream.concat(
-                remainingDisplayRequiredBlocksConcat.stream(),
-                toSpawn.stream()
-                    .flatMap(schematicEntity ->
-                        getDisplayRequired(
-                            getBuildingInfo().entitiesRequiredItems.get(schematicEntity),
-                            getBuildingInfo().entitiesRequiredFluids.get(schematicEntity)
-                        )
-                    )
-            ).collect(Collectors.toList())
-        ));
-        tile.getWorldBC().profiler.endSection();
-        // Kill not needed entities
-        tile.getWorldBC().profiler.startSection("toKill");
-        List<Entity> toKill = entitiesWithinBox.stream()
-            .filter(entity ->
-                entity != null &&
-                    getBuildingInfo().entities.stream()
-                        .map(ISchematicEntity::getPos)
-                        .map(new Vec3d(getBuildingInfo().offsetPos)::add)
-                        .map(entity.getPositionVector()::distanceTo)
-                        .noneMatch(distance -> distance < MAX_ENTITY_DISTANCE) &&
-                    SchematicEntityManager.getSchematicEntity(new SchematicEntityContext(
-                        tile.getWorldBC(),
-                        BlockPos.ORIGIN,
-                        entity
-                    )) != null
-            )
-            .collect(Collectors.toList());
-        if (!toKill.isEmpty()) {
-            if (!tile.getBattery().isFull()) {
-                return false;
-            } else {
-                tile.getWorldBC().profiler.startSection("kill");
-                toKill.forEach(Entity::setDead);
-                tile.getWorldBC().profiler.endSection();
-            }
-        }
-        tile.getWorldBC().profiler.endSection();
-        // Call superclass method
-        if (super.tick()) {
-            // Spawn needed entities
-            if (!toSpawn.isEmpty()) {
-                if (!tile.getBattery().isFull()) {
-                    return false;
-                } else {
-                    tile.getWorldBC().profiler.startSection("spawn");
-                    toSpawn.stream()
-                        .filter(schematicEntity ->
-                            tryExtractRequired(
-                                getBuildingInfo().entitiesRequiredItems.get(schematicEntity),
-                                getBuildingInfo().entitiesRequiredFluids.get(schematicEntity),
-                                true
-                            ).isPresent()
-                        )
-                        .filter(schematicEntity ->
-                            schematicEntity.build(tile.getWorldBC(), getBuildingInfo().offsetPos) != null
-                        )
-                        .forEach(schematicEntity ->
-                            tryExtractRequired(
-                                getBuildingInfo().entitiesRequiredItems.get(schematicEntity),
-                                getBuildingInfo().entitiesRequiredFluids.get(schematicEntity),
-                                false
-                            )
-                        );
-                    tile.getWorldBC().profiler.endSection();
-                }
-            }
-            return true;
-        } else {
-            return false;
+    private void changeMaterials(int index, int direction) {
+        var stacks = getBuildingInfo().toPlaceRequiredItems[index];
+        if (stacks == null) return;
+        for (ItemStack stack : stacks) {
+            if (stack.isEmpty()) continue;
+            var variant = ItemVariant.of(stack);
+            long count = remainingItems.getOrDefault(variant, 0L) + (long) direction * stack.getCount();
+            if (count <= 0) remainingItems.remove(variant);
+            else remainingItems.put(variant, count);
         }
     }
-
-    @Override
-    protected boolean check(BlockPos blockPos) {
-        if (super.check(blockPos)) {
-            remainingDisplayRequiredBlocks[posToIndex(blockPos)] =
-                checkResults[posToIndex(blockPos)] != CHECK_RESULT_CORRECT
-                    ?
-                    getDisplayRequired(
-                        getBuildingInfo().toPlaceRequiredItems[posToIndex(blockPos)],
-                        getBuildingInfo().toPlaceRequiredFluids[posToIndex(blockPos)]
-                    ).collect(Collectors.toList())
-                    : Collections.emptyList();
-            return true;
-        } else {
-            return false;
+    /** Bounded UI view; these are display entries, never inventory slots. */
+    public List<Material> getRemainingMaterials(int limit) {
+        List<Material> result = new ArrayList<>();
+        var combined=new LinkedHashMap<>(remainingItems);
+        for(var stack:entityWork.materials())if(!stack.isEmpty())combined.merge(ItemVariant.of(stack),(long)stack.getCount(),Long::sum);
+        for (var entry : combined.entrySet()) {
+            if (result.size() >= limit) break;
+            result.add(new Material(entry.getKey().toStack(), entry.getValue()));
         }
-    }
-
-    @Override
-    protected void afterChecks() {
-        remainingDisplayRequiredBlocksConcat = StackUtil.mergeSameItems(
-            Arrays.stream(remainingDisplayRequiredBlocks)
-                .flatMap(Collection::stream)
-                .collect(Collectors.toList())
-        );
-    }
-
-    @Override
-    public void writeToByteBuf(PacketBufferBC buffer) {
-        super.writeToByteBuf(buffer);
-        buffer.writeInt(remainingDisplayRequired.size());
-        remainingDisplayRequired.forEach(stack -> {
-            buffer.writeItemStack(stack);
-            buffer.writeInt(stack.getCount());
-        });
-    }
-
-    @Override
-    public void readFromByteBuf(PacketBufferBC buffer) {
-        super.readFromByteBuf(buffer);
-        remainingDisplayRequired.clear();
-        IntStream.range(0, buffer.readInt()).mapToObj(i -> {
-            ItemStack stack;
-            try {
-                stack = buffer.readItemStack();
-            } catch (IOException e) {
-                throw new RuntimeException(e);
-            }
-            stack.setCount(buffer.readInt());
-            return stack;
-        }).forEach(remainingDisplayRequired::add);
+        return List.copyOf(result);
     }
 }

@@ -1,150 +1,30 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.silicon.recipe;
 
-import net.minecraft.inventory.InventoryCrafting;
+import buildcraft.silicon.*;
+import buildcraft.silicon.item.ItemPluggableFacade;
+import net.minecraft.inventory.RecipeInputInventory;
 import net.minecraft.item.ItemStack;
-import net.minecraft.item.crafting.IRecipe;
-import net.minecraft.util.NonNullList;
-import net.minecraft.util.ResourceLocation;
+import net.minecraft.recipe.*;
+import net.minecraft.recipe.book.CraftingRecipeCategory;
+import net.minecraft.registry.DynamicRegistryManager;
+import net.minecraft.util.Identifier;
 import net.minecraft.world.World;
 
-import net.minecraftforge.common.ForgeHooks;
-
-import buildcraft.api.facades.FacadeAPI;
-
-import buildcraft.lib.misc.StackUtil;
-import buildcraft.lib.recipe.ChangingItemStack;
-import buildcraft.lib.recipe.IRecipeViewable;
-
-import buildcraft.silicon.BCSiliconItems;
-import buildcraft.silicon.item.ItemPluggableFacade;
-import buildcraft.silicon.plug.FacadeBlockStateInfo;
-import buildcraft.silicon.plug.FacadeInstance;
-import buildcraft.silicon.plug.FacadeStateManager;
-import buildcraft.transport.BCTransport;
-
-public enum FacadeSwapRecipe implements IRecipe, IRecipeViewable.IViewableGrid {
-    INSTANCE;
-
-    private static final int TIME_GAP = 500;
-
-    private static final ChangingItemStack[] INPUTS = { null };
-    private static ChangingItemStack OUTPUTS;
-
-    public static void genRecipes() {
-        if (FacadeAPI.facadeItem == null) {
-            throw new IllegalStateException("Don't call FacadeSwapRecipe if the facade item doesn't exist!");
+public final class FacadeSwapRecipe extends SpecialCraftingRecipe {
+    public FacadeSwapRecipe(Identifier id,CraftingRecipeCategory category){super(id,category);}
+    @Override public boolean matches(RecipeInputInventory input,World world){return !result(input).isEmpty();}
+    @Override public ItemStack craft(RecipeInputInventory input,DynamicRegistryManager registry){return result(input);}
+    @Override public boolean fits(int width,int height){return width>=1 && height>=1;}
+    @Override public RecipeSerializer<?> getSerializer(){return BCSiliconRecipes.FACADE_SWAP;}
+    private static ItemStack result(RecipeInputInventory input){
+        ItemStack found=ItemStack.EMPTY;
+        for(int i=0;i<input.size();i++)if(!input.getStack(i).isEmpty()){
+            if(!found.isEmpty() || !input.getStack(i).isOf(BCSiliconItems.plugFacade))return ItemStack.EMPTY;found=input.getStack(i);
         }
-        NonNullList<ItemStack> list1 = NonNullList.create();
-        NonNullList<ItemStack> list2 = NonNullList.create();
-        for (FacadeBlockStateInfo info : FacadeStateManager.validFacadeStates.values()) {
-            if (info.isVisible) {
-                ItemStack stack = createFacade(info, false);
-                ItemStack stackHollow = createFacade(info, true);
-                list1.add(stack);
-                list1.add(stackHollow);
-                list2.add(stackHollow);
-                list2.add(stack);
-            }
-        }
-        if (!list1.isEmpty()) {
-            INPUTS[0] = new ChangingItemStack(list1);
-            INPUTS[0].setTimeGap(TIME_GAP);
-
-            OUTPUTS = new ChangingItemStack(list2);
-            OUTPUTS.setTimeGap(TIME_GAP);
-        }
-    }
-
-    @Override
-    public boolean matches(InventoryCrafting inv, World world) {
-        return !getCraftingResult(inv).isEmpty();
-    }
-
-    @Override
-    public ItemStack getCraftingResult(InventoryCrafting inv) {
-        ItemStack stackIn = StackUtil.EMPTY;
-        for (int s = 0; s < inv.getSizeInventory(); s++) {
-            ItemStack stack = inv.getStackInSlot(s);
-            if (!stack.isEmpty()) {
-                if (stackIn.isEmpty()) {
-                    stackIn = stack;
-                } else {
-                    return StackUtil.EMPTY;
-                }
-            }
-        }
-        if (stackIn.getItem() != BCSiliconItems.plugFacade) {
-            return StackUtil.EMPTY;
-        }
-        FacadeInstance states = ItemPluggableFacade.getStates(stackIn);
-        states = states.withSwappedIsHollow();
-        return BCSiliconItems.plugFacade.createItemStack(states);
-    }
-
-    @Override
-    public ItemStack getRecipeOutput() {
-        return StackUtil.EMPTY;
-    }
-
-    @Override
-    public NonNullList<ItemStack> getRemainingItems(InventoryCrafting inv) {
-        return ForgeHooks.defaultRecipeGetRemainingItems(inv);
-    }
-
-    @Override
-    public ChangingItemStack[] getRecipeInputs() {
-        if (INPUTS[0] == null) {
-            genRecipes();
-        }
-        return INPUTS;
-    }
-
-    @Override
-    public ChangingItemStack getRecipeOutputs() {
-        if (OUTPUTS == null) {
-            genRecipes();
-        }
-        return OUTPUTS;
-    }
-
-    private static ItemStack createFacade(FacadeBlockStateInfo info, boolean isHollow) {
-        FacadeInstance state = FacadeInstance.createSingle(info, isHollow);
-        return BCSiliconItems.plugFacade.createItemStack(state);
-    }
-
-    @Override
-    public int getRecipeWidth() {
-        return 1;
-    }
-
-    @Override
-    public int getRecipeHeight() {
-        return 1;
-    }
-
-    @Override
-    public IRecipe setRegistryName(ResourceLocation name) {
-        return this;
-    }
-
-    @Override
-    public ResourceLocation getRegistryName() {
-        return new ResourceLocation(BCTransport.MODID, "facade_swap");
-    }
-
-    @Override
-    public Class<IRecipe> getRegistryType() {
-        return IRecipe.class;
-    }
-
-    @Override
-    public boolean canFit(int width, int height) {
-        return width >= 1 && height >= 1;
+        if(found.isEmpty())return ItemStack.EMPTY;
+        var result=found.copyWithCount(1);
+        result.getOrCreateNbt().remove("states");
+        result.getOrCreateNbt().put("facade",ItemPluggableFacade.getStates(found).withSwappedIsHollow().writeToNbt());return result;
     }
 }

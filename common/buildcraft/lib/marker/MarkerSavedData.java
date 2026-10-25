@@ -9,8 +9,8 @@ package buildcraft.lib.marker;
 import java.util.ArrayList;
 import java.util.List;
 
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.nbt.NBTTagList;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.nbt.NbtList;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.storage.WorldSavedData;
 
@@ -30,25 +30,28 @@ public abstract class MarkerSavedData<S extends MarkerSubCache<C>, C extends Mar
     }
 
     @Override
-    public void readFromNBT(NBTTagCompound nbt) {
+    public void readFromNBT(NbtCompound nbt) {
         markerPositions.clear();
         markerConnections.clear();
 
-        NBTTagList positionList = (NBTTagList) nbt.getTag("positions");
-        for (int i = 0; i < positionList.tagCount(); i++) {
-            markerPositions.add(NBTUtilBC.readBlockPos(positionList.get(i)));
+        NbtList positions=nbt.get("positions") instanceof NbtList list?list:new NbtList();
+        var known=new java.util.HashSet<BlockPos>();
+        for (int i=0;i<Math.min(1_048_576,positions.size());i++) {
+            var position=NBTUtilBC.readBlockPos(positions.get(i));
+            if (position!=null && known.add(position)) markerPositions.add(position);
         }
-
-        NBTTagList connectionList = (NBTTagList) nbt.getTag("connections");
-        for (int i = 0; i < connectionList.tagCount(); i++) {
-            positionList = (NBTTagList) connectionList.get(i);
-            List<BlockPos> inner = new ArrayList<>();
-            markerConnections.add(inner);
-            for (int j = 0; j < positionList.tagCount(); j++) {
-                inner.add(NBTUtilBC.readBlockPos(positionList.get(j)));
+        NbtList connections=nbt.getList("connections",net.minecraft.nbt.NbtElement.LIST_TYPE);
+        var claimed=new java.util.HashSet<BlockPos>();
+        for (int i=0;i<Math.min(32767,connections.size());i++) {
+            if (!(connections.get(i) instanceof NbtList entries) || entries.size()<2 || entries.size()>32767) continue;
+            List<BlockPos> inner=new ArrayList<>();boolean valid=true;
+            for (var entry:entries) {
+                var position=NBTUtilBC.readBlockPos(entry);
+                if (position==null || !known.contains(position) || claimed.contains(position)) {valid=false;break;}
+                inner.add(position);
             }
+            if (valid && new java.util.HashSet<>(inner).size()>=2) {markerConnections.add(inner);claimed.addAll(inner);}
         }
-
         if (DEBUG_FULL) {
             BCLog.logger.info("[lib.marker.full] Reading from NBT (" + mapName + ")");
             BCLog.logger.info("[lib.marker.full]  - Positions:");
@@ -66,7 +69,7 @@ public abstract class MarkerSavedData<S extends MarkerSubCache<C>, C extends Mar
     }
 
     @Override
-    public NBTTagCompound writeToNBT(NBTTagCompound nbt) {
+    public NbtCompound writeToNBT(NbtCompound nbt) {
         markerPositions.clear();
         markerConnections.clear();
 
@@ -75,21 +78,21 @@ public abstract class MarkerSavedData<S extends MarkerSubCache<C>, C extends Mar
             markerConnections.add(new ArrayList<>(connection.getMarkerPositions()));
         }
 
-        NBTTagList positionList = new NBTTagList();
+        NbtList positionList = new NbtList();
         for (BlockPos p : markerPositions) {
-            positionList.appendTag(NBTUtilBC.writeBlockPos(p));
+            positionList.add(NBTUtilBC.writeBlockPos(p));
         }
-        nbt.setTag("positions", positionList);
+        nbt.put("positions", positionList);
 
-        NBTTagList connectionList = new NBTTagList();
+        NbtList connectionList = new NbtList();
         for (List<BlockPos> connection : markerConnections) {
-            NBTTagList inner = new NBTTagList();
+            NbtList inner = new NbtList();
             for (BlockPos p : connection) {
-                inner.appendTag(NBTUtilBC.writeBlockPos(p));
+                inner.add(NBTUtilBC.writeBlockPos(p));
             }
-            connectionList.appendTag(inner);
+            connectionList.add(inner);
         }
-        nbt.setTag("connections", connectionList);
+        nbt.put("connections", connectionList);
 
         if (DEBUG_FULL) {
             BCLog.logger.info("[lib.marker.full] Writing to NBT (" + mapName + ")");

@@ -1,92 +1,64 @@
 /*
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
  */
-
 package buildcraft.lib.net.cache;
 
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Collections;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
-
-import javax.annotation.Nonnull;
-
+import net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant;
 import net.minecraft.item.ItemStack;
+import buildcraft.lib.compat.FluidStackBC;
 
-import net.minecraftforge.fluids.FluidStack;
-import net.minecraftforge.fml.common.Loader;
-import net.minecraftforge.fml.common.LoaderState;
-import net.minecraftforge.fml.common.event.FMLPostInitializationEvent;
-import net.minecraftforge.fml.common.event.FMLPreInitializationEvent;
+/** Shared cache registration; values are reset at connection/server lifecycle boundaries. */
+public final class BuildCraftObjectCaches {
+    private static final List<NetworkedObjectCache<?>> REGISTRY = new ArrayList<>();
+    public static final List<NetworkedObjectCache<?>> CACHES = Collections.unmodifiableList(REGISTRY);
+    public static final NetworkedItemStackCache CACHE_ITEMS = registerCache(new NetworkedItemStackCache());
+    public static final NetworkedFluidStackCache CACHE_FLUIDS = registerCache(new NetworkedFluidStackCache());
+    private static volatile boolean frozen;
 
-import buildcraft.api.core.BCLog;
+    private BuildCraftObjectCaches() {}
 
-import buildcraft.lib.misc.ItemStackKey;
-
-/** Stores default caches for {@link ItemStack} and {@link FluidStack}. Note that because {@link ItemStack} doesn't
- * override {@link #hashCode()} or {@link #equals(Object)} {@link ItemStackKey} is used as the key type instead, so you
- * probably want to use {@link #storeItemStack(ItemStack)}, {@link #getItemStackId(ItemStack)} and
- * {@link #retrieveItemStack(int)} instead of {@link #CACHE_ITEMS} directly. This also stores the */
-public class BuildCraftObjectCaches {
-    public static final NetworkedItemStackCache CACHE_ITEMS = new NetworkedItemStackCache();
-    public static final NetworkedFluidStackCache CACHE_FLUIDS = new NetworkedFluidStackCache();
-
-    static final List<NetworkedObjectCache<?>> CACHES = new ArrayList<>();
-
-    public static void registerCache(NetworkedObjectCache<?> cache) {
-        if (Loader.instance().hasReachedState(LoaderState.POSTINITIALIZATION)) {
-            throw new IllegalStateException("May only construct a cache BEFORE post-init!");
-        }
-        BuildCraftObjectCaches.CACHES.add(cache);
+    public static <C extends NetworkedObjectCache<?>> C registerCache(C cache) {
+        if (frozen) throw new IllegalStateException("Cannot register a cache after a connection starts");
+        if (REGISTRY.contains(cache)) throw new IllegalArgumentException("Cache already registered");
+        if (REGISTRY.size() >= 256) throw new IllegalStateException("Too many network caches");
+        REGISTRY.add(java.util.Objects.requireNonNull(cache));
+        return cache;
     }
 
-    /** @see NetworkedObjectCache.ServerView#store(Object) */
-    public static int storeItemStack(@Nonnull ItemStack stack) {
-        return CACHE_ITEMS.server().store(stack);
+    static NetworkedObjectCache<?> getCache(int id) {
+        if (id < 0 || id >= REGISTRY.size()) throw new IllegalArgumentException("Unknown cache: " + id);
+        return REGISTRY.get(id);
     }
 
-    /** @see NetworkedObjectCache.ServerView#getId(Object) */
-    public static int getItemStackId(@Nonnull ItemStack stack) {
-        return CACHE_ITEMS.server().getId(stack);
+    public static int storeItemStack(ItemStack stack) { return CACHE_ITEMS.server().store(stack); }
+    public static int getItemStackId(ItemStack stack) { return CACHE_ITEMS.server().getId(stack); }
+    public static Supplier<ItemStack> retrieveItemStack(int id) { return CACHE_ITEMS.client().retrieve(id); }
+    public static int storeFluid(FluidVariant fluid) { return CACHE_FLUIDS.server().store(FluidStackBC.of(fluid, 1)); }
+    public static int getFluidId(FluidVariant fluid) { return CACHE_FLUIDS.server().getId(FluidStackBC.of(fluid, 1)); }
+    public static Supplier<FluidVariant> retrieveFluid(int id) {
+        NetworkedFluidStackCache.Link link = CACHE_FLUIDS.client().retrieve(id);
+        return () -> link.get().getFluidVariant();
     }
 
-    /** @see NetworkedObjectCache.ClientView#retrieve(int) */
-    public static Supplier<ItemStack> retrieveItemStack(int id) {
-        return CACHE_ITEMS.client().retrieve(id);
-    }
-
-    /** Called by BuildCraftLib in the {@link FMLPreInitializationEvent} */
-    public static void fmlPreInit() {
-        registerCache(CACHE_ITEMS);
-        registerCache(CACHE_FLUIDS);
-    }
-
-    /** Called by BuildCraftLib in the {@link FMLPostInitializationEvent} */
-    public static void fmlPostInit() {
-        CACHES.sort(Comparator.comparing(a -> a.getClass().getSimpleName()));
-        if (NetworkedObjectCache.DEBUG_LOG) {
-            BCLog.logger.info("[lib.net.cache] Sorted list of networked object caches:");
-            for (int i = 0; i < CACHES.size(); i++) {
-                final NetworkedObjectCache<?> cache = CACHES.get(i);
-                BCLog.logger.info("  " + i + " = " + cache.getCacheName());
-            }
-            BCLog.logger.info("[lib.net.cache] Total of " + CACHES.size() + " caches");
-        }
-    }
-
-    /** Called by BuildCraftLib on every client tick. */
-    public static void onClientTick() {
-        for (NetworkedObjectCache<?> cache : CACHES) {
-            cache.onClientWorldTick();
-        }
-    }
-
-    /** Called by BuildCraftLib on the client side whenever it joins a server. */
     public static void onClientJoinServer() {
-        for (NetworkedObjectCache<?> cache : CACHES) {
-            cache.onClientJoinServer();
-        }
+        frozen = true;
+        CACHES.forEach(NetworkedObjectCache::onClientJoinServer);
     }
+
+    public static void onClientTick(Consumer<MessageObjectCacheRequest> sender) {
+        CACHES.forEach(cache -> cache.onClientWorldTick(sender));
+    }
+
+    public static void onServerStarting() {
+        frozen = true;
+        onServerStopped();
+    }
+
+    public static void onServerStopped() { CACHES.forEach(NetworkedObjectCache::onServerStopped); }
 }

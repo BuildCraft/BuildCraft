@@ -1,117 +1,77 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0
+ * Native laser-powered crafting. Remake by FelixMantra.
  */
-
 package buildcraft.silicon.tile;
 
 import java.io.IOException;
-
-import javax.annotation.Nonnull;
-
-import net.minecraft.inventory.InventoryCrafting;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.entity.BlockEntityType;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.item.ItemStack;
-
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.items.IItemHandlerModifiable;
-
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.Hand;
+import net.minecraft.util.math.*;
 import buildcraft.api.core.EnumPipePart;
 import buildcraft.api.mj.MjAPI;
-
+import buildcraft.lib.misc.data.IdAllocator;
 import buildcraft.lib.net.PacketBufferBC;
-import buildcraft.lib.tile.craft.IAutoCraft;
-import buildcraft.lib.tile.craft.WorkbenchCrafting;
+import buildcraft.lib.tile.TileBC_Neptune;
+import buildcraft.lib.tile.craft.*;
+import buildcraft.lib.tile.item.*;
 import buildcraft.lib.tile.item.ItemHandlerManager.EnumAccess;
-import buildcraft.lib.tile.item.ItemHandlerSimple;
 
-public class TileAdvancedCraftingTable extends TileLaserTableBase implements IAutoCraft {
-    private static final long POWER_REQ = 500 * MjAPI.MJ;
-
-    public final ItemHandlerSimple invBlueprint;
-    public final ItemHandlerSimple invMaterials;
-    public final ItemHandlerSimple invResults;
+/** Nine ghost inputs, fifteen material slots and nine outputs; exactly 500 MJ per craft. */
+public final class TileAdvancedCraftingTable extends TileLaserTableBase implements IAutoCraft {
+    public static final IdAllocator IDS=TileBC_Neptune.IDS.makeChild("advancedCraftingTable");
+    public static final long POWER_REQUIRED=500*MjAPI.MJ;
+    public final ItemHandlerSimple invBlueprint,invMaterials,invResults;
     private final WorkbenchCrafting crafting;
+    public ItemStack resultClient=ItemStack.EMPTY;
+    private long previewRevision=-1;
 
-    public ItemStack resultClient = ItemStack.EMPTY;
-
-    public TileAdvancedCraftingTable() {
-        invBlueprint = itemManager.addInvHandler("blueprint", 3 * 3, EnumAccess.PHANTOM);
-        invMaterials = itemManager.addInvHandler("materials", 5 * 3, EnumAccess.INSERT, EnumPipePart.VALUES);
-        invResults = itemManager.addInvHandler("result", 3 * 3, EnumAccess.EXTRACT, EnumPipePart.VALUES);
-        crafting = new WorkbenchCrafting(3, 3, this, invBlueprint, invMaterials, invResults);
+    public TileAdvancedCraftingTable(BlockEntityType<?> type,BlockPos pos,BlockState state) {
+        super(type,pos,state);
+        invBlueprint=itemManager.addInvHandler("blueprint",9,EnumAccess.PHANTOM);
+        invBlueprint.setLimitedInsertor(1);
+        invMaterials=itemManager.addInvHandler("materials",15,EnumAccess.INSERT,EnumPipePart.VALUES);
+        invResults=itemManager.addInvHandler("result",9,EnumAccess.EXTRACT,EnumPipePart.VALUES);
+        crafting=new WorkbenchCrafting(3,3,this,invBlueprint,invMaterials,invResults);
     }
-
-    @Override
-    protected void onSlotChange(IItemHandlerModifiable handler, int slot, @Nonnull ItemStack before,
-        @Nonnull ItemStack after) {
-        super.onSlotChange(handler, slot, before, after);
-        if (!ItemStack.areItemStacksEqual(before, after)) {
-            crafting.onInventoryChange(handler);
+    @Override public IdAllocator getIdAllocator(){return IDS;}
+    @Override protected void onSlotChange(Object handler,int slot,ItemStack before,ItemStack after) {
+        super.onSlotChange(handler,slot,before,after);
+        if(crafting!=null && handler==invBlueprint && !ItemStack.areEqual(before,after))crafting.markBlueprintDirty();
+    }
+    @Override public long getTarget() {
+        if(world==null)return 0;
+        return world.isClient || crafting.canCraft()?POWER_REQUIRED:0;
+    }
+    @Override public void tick() {
+        super.tick();
+        if(!isStorageAvailable() || world.isClient)return;
+        crafting.tick();
+        if(power>=POWER_REQUIRED && crafting.craft()){power-=POWER_REQUIRED;markDirty();}
+        if(previewRevision!=crafting.getRevision()) {
+            previewRevision=crafting.getRevision();sendNetworkGuiUpdate(NET_GUI_DATA);
         }
     }
-
-    @Override
-    public long getTarget() {
-        return world.isRemote ? POWER_REQ : crafting.canCraft() ? POWER_REQ : 0;
+    public ItemStack getRecipePreview(){return world!=null && world.isClient?resultClient.copy():crafting.getResult();}
+    @Override public ItemStack getCurrentRecipeOutput(){return getRecipePreview();}
+    @Override public ItemHandlerSimple getInvBlueprint(){return invBlueprint;}
+    @Override public boolean onActivated(PlayerEntity player,Hand hand,Direction face,float x,float y,float z) {
+        if(!canInteractWith(player) || player.getStackInHand(hand).getItem() instanceof buildcraft.api.tools.IToolWrench)return false;
+        if(!world.isClient)buildcraft.silicon.BCSiliconScreens.openAdvanced(player,this);
+        return true;
     }
-
-    @Override
-    public void update() {
-        super.update();
-        if (world.isRemote) {
-            return;
-        }
-        boolean didChange = crafting.tick();
-        if (crafting.canCraft()) {
-            if (power >= POWER_REQ) {
-                if (crafting.craft()) {
-                    // This is used for #hasWork(), to ensure that it doesn't return
-                    // false for the one tick in between crafts.
-                    power -= POWER_REQ;
-                }
-            }
-        }
-        if (didChange) {
-            sendNetworkGuiUpdate(NET_GUI_DATA);
-        }
+    @Override public void readFromNBT(NbtCompound nbt) {
+        super.readFromNBT(nbt);power=Math.min(POWER_REQUIRED,power);crafting.markBlueprintDirty();previewRevision=-1;
     }
-
-    @Override
-    public void readPayload(int id, PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
-        super.readPayload(id, buffer, side, ctx);
-        if (side == Side.CLIENT) {
-            if (id == NET_GUI_DATA) {
-                resultClient = buffer.readItemStack();
-            }
-        }
+    @Override public void writePayload(int id,PacketBufferBC buffer,NetSide side) {
+        super.writePayload(id,buffer,side);
+        if(side==NetSide.SERVER && id==NET_GUI_DATA)buffer.writeItemStack(getRecipePreview());
     }
-
-    @Override
-    public void writePayload(int id, PacketBufferBC buffer, Side side) {
-        super.writePayload(id, buffer, side);
-        if (side == Side.SERVER) {
-            if (id == NET_GUI_DATA) {
-                buffer.writeItemStack(crafting.getAssumedResult());
-            }
-        }
-
-    }
-
-    public InventoryCrafting getWorkbenchCrafting() {
-        return crafting;
-    }
-
-    // IAutoCraft
-
-    @Override
-    public ItemStack getCurrentRecipeOutput() {
-        return crafting.getAssumedResult();
-    }
-
-    @Override
-    public ItemHandlerSimple getInvBlueprint() {
-        return invBlueprint;
+    @Override public void readPayload(int id,PacketBufferBC buffer,NetSide side,Object context) throws IOException {
+        super.readPayload(id,buffer,side,context);
+        if(side==NetSide.CLIENT && id==NET_GUI_DATA)resultClient=buffer.readItemStack();
     }
 }

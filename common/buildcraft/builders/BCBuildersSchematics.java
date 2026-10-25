@@ -8,12 +8,12 @@ import java.util.stream.StreamSupport;
 
 import javax.annotation.Nonnull;
 
-import net.minecraft.block.BlockBanner;
-import net.minecraft.block.BlockVine;
-import net.minecraft.item.EnumDyeColor;
-import net.minecraft.item.ItemBanner;
+import net.minecraft.block.AbstractBannerBlock;
+import net.minecraft.block.VineBlock;
+import net.minecraft.util.DyeColor;
+import net.minecraft.item.BannerItem;
 import net.minecraft.item.ItemStack;
-import net.minecraft.util.EnumFacing;
+import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
 
@@ -26,6 +26,7 @@ import buildcraft.builders.snapshot.SchematicBlockAir;
 import buildcraft.builders.snapshot.SchematicBlockDefault;
 import buildcraft.builders.snapshot.SchematicBlockFluid;
 import buildcraft.builders.snapshot.SchematicEntityDefault;
+import buildcraft.builders.snapshot.SchematicEntityGroup;
 
 public class BCBuildersSchematics {
     public static void preInit() {
@@ -33,16 +34,18 @@ public class BCBuildersSchematics {
         registerSchematicFactory("default", 100, SchematicBlockDefault::predicate, SchematicBlockDefault::new);
         registerSchematicFactory("fluid", 200, SchematicBlockFluid::predicate, SchematicBlockFluid::new);
 
-        registerSchematicFactory("banner", 300, c -> c.block instanceof BlockBanner, BCBuildersSchematics::getBanner);
-        registerSchematicFactory("vine", 300, c -> c.block instanceof BlockVine, BCBuildersSchematics::getVine);
+        registerSchematicFactory("banner", 300, c -> c.block instanceof AbstractBannerBlock, BCBuildersSchematics::getBanner);
+        registerSchematicFactory("vine", 300, c -> c.block instanceof VineBlock, BCBuildersSchematics::getVine);
 
-        SchematicEntityFactoryRegistry.registerFactory("default", 100, SchematicEntityDefault::predicate,
+        SchematicEntityFactoryRegistry.registerFactory("buildcraftbuilders:default", 100, SchematicEntityDefault::predicate,
             SchematicEntityDefault::new);
+        SchematicEntityFactoryRegistry.registerFactory("buildcraftbuilders:riding_group", 200, SchematicEntityGroup::predicate,
+            SchematicEntityGroup::new);
     }
 
     private static <S extends ISchematicBlock> void registerSchematicFactory(String name, int priority,
         Predicate<SchematicBlockContext> predicate, Supplier<S> supplier) {
-        SchematicBlockFactoryRegistry.registerFactory(name, priority, predicate, supplier);
+        SchematicBlockFactoryRegistry.registerFactory("buildcraftbuilders:" + name, priority, predicate, supplier);
     }
 
     private static SchematicBlockDefault getBanner() {
@@ -50,8 +53,9 @@ public class BCBuildersSchematics {
             @Nonnull
             @Override
             public List<ItemStack> computeRequiredItems() {
-                return Collections.singletonList(ItemBanner.makeBanner(
-                    EnumDyeColor.byDyeDamage(tileNbt.getInteger("Base")), tileNbt.getTagList("Patterns", 10)));
+                var banner = new net.minecraft.block.entity.BannerBlockEntity(BlockPos.ORIGIN, blockState);
+                if (tileNbt != null) banner.readNbt(tileNbt.copy());
+                return List.of(banner.getPickStack());
             }
         };
     }
@@ -60,11 +64,7 @@ public class BCBuildersSchematics {
         return new SchematicBlockDefault() {
             @Override
             public boolean isReadyToBuild(World world, BlockPos blockPos) {
-                return super.isReadyToBuild(world, blockPos)
-                    && (world.getBlockState(blockPos.up()).getBlock() instanceof BlockVine
-                        || StreamSupport.stream(EnumFacing.Plane.HORIZONTAL.spliterator(), false).map(blockPos::offset)
-                            .map(world::getBlockState)
-                            .anyMatch(state -> state.isFullCube() && state.getMaterial().blocksMovement()));
+                return super.isReadyToBuild(world, blockPos);
             }
         };
     }

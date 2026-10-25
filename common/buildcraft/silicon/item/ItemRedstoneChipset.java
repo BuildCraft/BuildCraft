@@ -2,47 +2,24 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
-
 package buildcraft.silicon.item;
 
-import gnu.trove.map.hash.TIntObjectHashMap;
+import net.minecraft.item.Item;
 
-import net.minecraft.client.renderer.block.model.ModelResourceLocation;
-import net.minecraft.creativetab.CreativeTabs;
-import net.minecraft.item.ItemStack;
-import net.minecraft.util.NonNullList;
+/** Original five chipset materials preserved as native NBT variants. */
+public class ItemRedstoneChipset extends Item {
 
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
-import buildcraft.api.enums.EnumRedstoneChipset;
-
-import buildcraft.lib.item.ItemBC_Neptune;
-
-public class ItemRedstoneChipset extends ItemBC_Neptune {
-    public ItemRedstoneChipset(String id) {
-        super(id);
-        setHasSubtypes(true);
+    public ItemRedstoneChipset(Settings settings) {
+        super(settings);
     }
-
-    @Override
-    @SideOnly(Side.CLIENT)
-    public void addModelVariants(TIntObjectHashMap<ModelResourceLocation> variants) {
-        for (EnumRedstoneChipset type : EnumRedstoneChipset.values()) {
-            addVariant(variants, type.ordinal(), type.getName());
-        }
+    @Override public net.minecraft.text.Text getName(net.minecraft.item.ItemStack stack) {
+        return net.minecraft.text.Text.translatable("item.buildcraftsilicon.redstone_chipset."+buildcraft.api.enums.EnumRedstoneChipset.fromStack(stack).asString());
     }
-
-    @Override
-    public void addSubItems(CreativeTabs tab, NonNullList<ItemStack> subItems) {
-        for (EnumRedstoneChipset type : EnumRedstoneChipset.values()) {
-            subItems.add(new ItemStack(this, 1, type.ordinal()));
-        }
-    }
-
-    @Override
-    public String getUnlocalizedName(ItemStack stack) {
-        return "item.redstone_" + EnumRedstoneChipset.values()[stack.getMetadata()].getName() + "_chipset";
+    @Override public void appendTooltip(net.minecraft.item.ItemStack stack,net.minecraft.world.World world,
+            java.util.List<net.minecraft.text.Text> tooltip,net.minecraft.client.item.TooltipContext context) {
+        tooltip.add(net.minecraft.text.Text.literal("Remake by FelixMantra").formatted(net.minecraft.util.Formatting.GOLD));
     }
 }

@@ -8,12 +8,12 @@ package buildcraft.lib.client.model.json;
 
 import java.util.List;
 
-import javax.vecmath.Vector3f;
+import org.joml.Vector3f;
 
 import com.google.gson.JsonObject;
 
-import net.minecraft.client.renderer.texture.TextureAtlasSprite;
-import net.minecraft.util.EnumFacing;
+import net.minecraft.client.texture.Sprite;
+import net.minecraft.util.math.Direction;
 
 import buildcraft.lib.client.model.ModelUtil;
 import buildcraft.lib.client.model.ModelUtil.UvFaceData;
@@ -25,7 +25,7 @@ import buildcraft.lib.expression.api.IExpressionNode.INodeDouble;
 import buildcraft.lib.expression.api.IExpressionNode.INodeLong;
 import buildcraft.lib.expression.node.value.NodeConstantBoolean;
 import buildcraft.lib.expression.node.value.NodeConstantLong;
-import buildcraft.lib.misc.RenderUtil;
+import buildcraft.lib.misc.ColourUtil;
 
 public abstract class VariablePartCuboidBase extends JsonVariableModelPart {
     public final INodeDouble[] from;
@@ -51,12 +51,12 @@ public abstract class VariablePartCuboidBase extends JsonVariableModelPart {
             float[] t = bakePosition(to);
             boolean s = shade.evaluate();
             int l = (int) (light.evaluate() & 15);
-            int rgba = RenderUtil.swapARGBforABGR((int) colour.evaluate());
-            for (EnumFacing face : EnumFacing.VALUES) {
+            int rgba = ColourUtil.swapArgbToAbgr((int) colour.evaluate());
+            for (Direction face : Direction.values()) {
                 VariableFaceData data = getFaceData(face, spriteLookup);
                 if (data != null) {
                     Vector3f radius = new Vector3f(t[0] - f[0], t[1] - f[1], t[2] - f[2]);
-                    radius.scale(0.5f);
+                    radius.mul(0.5f);
                     Vector3f center = new Vector3f(f);
                     center.add(radius);
                     MutableQuad quad = ModelUtil.createFace(face, center, radius, data.uvs);
@@ -77,11 +77,11 @@ public abstract class VariablePartCuboidBase extends JsonVariableModelPart {
         }
     }
 
-    protected abstract VariableFaceData getFaceData(EnumFacing side, ITextureGetter spriteLookup);
+    protected abstract VariableFaceData getFaceData(Direction side, ITextureGetter spriteLookup);
 
     public static class VariableFaceData {
         public UvFaceData uvs = new UvFaceData();
-        public TextureAtlasSprite sprite;
+        public Sprite sprite;
         public int rotations = 0;
         public boolean invertNormal = false;
         public boolean bothSides = false;

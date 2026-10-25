@@ -4,20 +4,18 @@
 
 package buildcraft.lib.client.guide.parts.recipe;
 
-import java.util.List;
+import buildcraft.lib.compat.forge_stubs.OreDictionaryStub;
 
 import javax.annotation.Nonnull;
 
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
-import net.minecraft.item.crafting.IRecipe;
-import net.minecraft.item.crafting.Ingredient;
-import net.minecraft.nbt.NBTTagList;
-import net.minecraft.util.NonNullList;
+import net.minecraft.recipe.Ingredient;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.nbt.NbtList;
+import net.minecraft.util.collection.DefaultedList;
 
-import net.minecraftforge.common.crafting.IShapedRecipe;
-import net.minecraftforge.fml.common.registry.ForgeRegistries;
-import net.minecraftforge.oredict.OreDictionary;
+// STUB(R.Chen): OreDictionaryStub removed — TODO(R.Chen): implement via Tags
 
 import buildcraft.api.core.BCLog;
 
@@ -35,41 +33,42 @@ public class GuideCraftingFactory implements GuidePartFactory {
     public GuideCraftingFactory(Ingredient[][] input, ItemStack output) {
         this.input = new NonNullMatrix<>(input, Ingredient.EMPTY);
         this.output = StackUtil.asNonNull(output);
-        NBTTagList hashNbt = new NBTTagList();
+        NbtList hashNbt = new NbtList();
         for (Ingredient ingredient : this.input) {
-            NBTTagList list = new NBTTagList();
+            NbtList list = new NbtList();
             for (ItemStack stack : ingredient.getMatchingStacks()) {
-                list.appendTag(stack.serializeNBT());
+                list.add(stack.writeNbt(new NbtCompound()));
             }
-            hashNbt.appendTag(list);
+            hashNbt.add(list);
         }
-        this.hash = hashNbt.hashCode();
+        this.hash = 31 * hashNbt.hashCode() + output.writeNbt(new NbtCompound()).hashCode();
     }
 
     public static GuidePartFactory create(@Nonnull ItemStack stack) {
-        for (IRecipe recipe : ForgeRegistries.RECIPES) {
-            if (OreDictionary.itemMatches(stack, StackUtil.asNonNull(recipe.getRecipeOutput()), false)) {
+        for (net.minecraft.recipe.CraftingRecipe recipe : GuideRecipes.all(net.minecraft.recipe.RecipeType.CRAFTING)) {
+            if (ItemStack.areItemsEqual(stack, recipe.getOutput(GuideRecipes.registries()))) {
                 GuidePartFactory val = getFactory(recipe);
                 if (val != null) {
                     return val;
                 } else {
                     BCLog.logger.warn("[lib.guide.crafting] Found a matching recipe, but of an unknown "
-                        + recipe.getClass() + " for " + stack.getDisplayName());
+                        + recipe.getClass() + " for " + stack.getName().getString());
                 }
             }
         }
         return null;
     }
 
-    public static GuidePartFactory getFactory(IRecipe recipe) {
-        ItemStack output = recipe.getRecipeOutput();
-        NonNullList<Ingredient> input = recipe.getIngredients();
+    public static GuidePartFactory getFactory(net.minecraft.recipe.CraftingRecipe recipe) {
+        ItemStack output = recipe.getOutput(GuideRecipes.registries());
+        DefaultedList<Ingredient> input = recipe.getIngredients();
         if (input == null || input.isEmpty() || output.isEmpty()) {
             return null;
         }
         Ingredient[][] matrix = new Ingredient[3][3];
-        int maxX = recipe instanceof IShapedRecipe ? ((IShapedRecipe) recipe).getRecipeWidth() : 3;
-        int maxY = recipe instanceof IShapedRecipe ? ((IShapedRecipe) recipe).getRecipeHeight() : 3;
+        int maxX = recipe instanceof net.minecraft.recipe.ShapedRecipe shaped ? shaped.getWidth() : 3;
+        int maxY = recipe instanceof net.minecraft.recipe.ShapedRecipe shaped ? shaped.getHeight() : 3;
+        if (maxX < 1 || maxY < 1 || maxX > 3 || maxY > 3 || input.size() > 9) return null;
         int offsetX = maxX == 1 ? 1 : 0;
         int offsetY = maxY == 1 ? 1 : 0;
         for (int y = 0; y < 3; y++) {
@@ -87,48 +86,6 @@ public class GuideCraftingFactory implements GuidePartFactory {
             }
         }
         return new GuideCraftingFactory(matrix, output);
-    }
-
-    @Nonnull
-    private static ItemStack oreConvert(Object object) {
-        if (object == null) {
-            return StackUtil.EMPTY;
-        }
-        if (object instanceof ItemStack) {
-            return ((ItemStack) object).copy();
-        }
-        if (object instanceof String) {
-            NonNullList<ItemStack> stacks = OreDictionary.getOres((String) object);
-            // It will be sorted out below
-            object = stacks;
-        }
-        if (object instanceof List<?>) {
-            List<?> list = (List<?>) object;
-            if (list.isEmpty()) {
-                return StackUtil.EMPTY;
-            }
-            Object first = list.get(0);
-            if (first == null) {
-                return StackUtil.EMPTY;
-            }
-            if (first instanceof ItemStack) {
-                ItemStack best = (ItemStack) first;
-                for (Object obj : list) {
-                    if (!(obj instanceof ItemStack)) {
-                        continue;
-                    }
-                    ItemStack stack = (ItemStack) obj;
-                    // The lower the ID of an item, the closer it is to minecraft. Hmmm.
-                    if (Item.getIdFromItem(stack.getItem()) < Item.getIdFromItem(best.getItem())) {
-                        best = stack;
-                    }
-                }
-                return best.copy();
-            }
-            BCLog.logger.warn("Found a list with unknown contents! " + first.getClass());
-        }
-        BCLog.logger.warn("Found an ore with an unknown " + object.getClass());
-        return StackUtil.EMPTY;
     }
 
     public static GuidePartFactory create(Item output) {
@@ -152,23 +109,23 @@ public class GuideCraftingFactory implements GuidePartFactory {
         if (obj.getClass() != getClass()) return false;
         GuideCraftingFactory other = (GuideCraftingFactory) obj;
         // Shortcut out of this full itemstack comparison as its really expensive
-        if (hash != other.hash) return false;
+        if (hash != other.hash || !ItemStack.areEqual(output, other.output)) return false;
         if (input.getWidth() != other.input.getWidth() || input.getHeight() != other.input.getHeight()) return false;
-        NBTTagList nbtThis = new NBTTagList();
+        NbtList nbtThis = new NbtList();
         for (Ingredient ingredient : this.input) {
-            NBTTagList list = new NBTTagList();
+            NbtList list = new NbtList();
             for (ItemStack stack : ingredient.getMatchingStacks()) {
-                list.appendTag(stack.serializeNBT());
+                list.add(stack.writeNbt(new NbtCompound()));
             }
-            nbtThis.appendTag(list);
+            nbtThis.add(list);
         }
-        NBTTagList nbtThat = new NBTTagList();
+        NbtList nbtThat = new NbtList();
         for (Ingredient ingredient : other.input) {
-            NBTTagList list = new NBTTagList();
+            NbtList list = new NbtList();
             for (ItemStack stack : ingredient.getMatchingStacks()) {
-                list.appendTag(stack.serializeNBT());
+                list.add(stack.writeNbt(new NbtCompound()));
             }
-            nbtThat.appendTag(list);
+            nbtThat.add(list);
         }
         return nbtThis.equals(nbtThat);
     }

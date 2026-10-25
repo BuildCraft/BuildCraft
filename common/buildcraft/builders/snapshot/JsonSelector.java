@@ -20,8 +20,8 @@ import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import com.google.gson.stream.JsonWriter;
 
-import net.minecraft.nbt.NBTBase;
-import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NbtElement;
+import net.minecraft.nbt.NbtCompound;
 
 @SuppressWarnings("WeakerAccess")
 public class JsonSelector {
@@ -34,10 +34,15 @@ public class JsonSelector {
         this.expressions = expressions;
     }
 
-    public boolean matches(Predicate<String> basePredicate, NBTTagCompound nbt) {
+    public boolean matches(Predicate<String> basePredicate, NbtCompound nbt) {
         return basePredicate.test(base) &&
-            expressions.stream()
-                .allMatch(expression -> expression.operation.compare(expression.key.get(nbt), expression.value));
+            (expressions == null ? java.util.stream.Stream.<Expression>empty() : expressions.stream())
+                .allMatch(expression -> {
+                    NbtElement actual = expression.key.get(nbt);
+                    if (actual == buildcraft.lib.misc.NBTUtilBC.NBT_NULL
+                        && expression.value != buildcraft.lib.misc.NBTUtilBC.NBT_NULL) return false;
+                    return expression.operation.compare(actual, expression.value);
+                });
     }
 
     public static final TypeAdapterFactory TYPE_ADAPTER_FACTORY = new TypeAdapterFactory() {
@@ -67,9 +72,9 @@ public class JsonSelector {
     private static class Expression {
         public final NbtPath key;
         public final EnumNbtCompareOperation operation;
-        public final NBTBase value;
+        public final NbtElement value;
 
-        public Expression(NbtPath key, EnumNbtCompareOperation operation, NBTBase value) {
+        public Expression(NbtPath key, EnumNbtCompareOperation operation, NbtElement value) {
             this.key = key;
             this.operation = operation;
             this.value = value;

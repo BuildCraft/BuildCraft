@@ -2,94 +2,89 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
 
 package buildcraft.transport.pipe.behaviour;
 
 import java.io.IOException;
-import java.util.Collections;
 
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.item.EnumDyeColor;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.network.PacketBuffer;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.math.RayTraceResult;
+import net.fabricmc.api.EnvType;
 
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
-import net.minecraftforge.fml.relauncher.Side;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.network.PacketByteBuf;
+import net.minecraft.util.DyeColor;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.Direction;
 
 import buildcraft.api.core.EnumPipePart;
 import buildcraft.api.transport.pipe.IPipe;
 import buildcraft.api.transport.pipe.IPipeHolder.PipeMessageReceiver;
 import buildcraft.api.transport.pipe.PipeBehaviour;
-import buildcraft.api.transport.pipe.PipeEventActionActivate;
 import buildcraft.api.transport.pipe.PipeEventHandler;
 import buildcraft.api.transport.pipe.PipeEventItem;
 import buildcraft.api.transport.pipe.PipeEventStatement;
 
-import buildcraft.lib.misc.EntityUtil;
 import buildcraft.lib.misc.NBTUtilBC;
-
-import buildcraft.transport.BCTransportStatements;
-import buildcraft.transport.statements.ActionPipeColor;
+import buildcraft.lib.tile.TileBC_Neptune.NetSide;
 
 public class PipeBehaviourLapis extends PipeBehaviour {
-    private EnumDyeColor colour = EnumDyeColor.WHITE;
+    private DyeColor colour = DyeColor.WHITE;
 
     public PipeBehaviourLapis(IPipe pipe) {
         super(pipe);
     }
 
-    public PipeBehaviourLapis(IPipe pipe, NBTTagCompound nbt) {
+    public PipeBehaviourLapis(IPipe pipe, NbtCompound nbt) {
         super(pipe, nbt);
-        colour = NBTUtilBC.readEnum(nbt.getTag("colour"), EnumDyeColor.class);
+        colour = NBTUtilBC.readEnum(nbt.get("colour"), DyeColor.class);
         if (colour == null) {
-            colour = EnumDyeColor.WHITE;
+            colour = DyeColor.WHITE;
         }
     }
 
     @Override
-    public NBTTagCompound writeToNbt() {
-        NBTTagCompound nbt = super.writeToNbt();
-        nbt.setTag("colour", NBTUtilBC.writeEnum(colour));
+    public NbtCompound writeToNbt() {
+        NbtCompound nbt = super.writeToNbt();
+        nbt.put("colour", NBTUtilBC.writeEnum(colour));
         return nbt;
     }
 
     @Override
-    public void writePayload(PacketBuffer buffer, Side side) {
+    public void writePayload(PacketByteBuf buffer, EnvType side) {
         super.writePayload(buffer, side);
-        if (side == Side.SERVER) {
-            buffer.writeByte(colour.getMetadata());
+        if (side == EnvType.SERVER) {
+            buffer.writeByte(colour.getId());
         }
     }
 
     @Override
-    public void readPayload(PacketBuffer buffer, Side side, MessageContext ctx) throws IOException {
+    public void readPayload(PacketByteBuf buffer, EnvType side, Object ctx) throws IOException {
         super.readPayload(buffer, side, ctx);
-        if (side == Side.CLIENT) {
-            colour = EnumDyeColor.byMetadata(buffer.readUnsignedByte());
+        if (side == EnvType.CLIENT) {
+            colour = DyeColor.byId(buffer.readUnsignedByte() & 15);
         }
     }
 
     @Override
-    public int getTextureIndex(EnumFacing face) {
-        return colour.getMetadata();
+    public int getTextureIndex(Direction face) {
+        return colour.getId();
     }
 
     @Override
-    public boolean onPipeActivate(EntityPlayer player, RayTraceResult trace, float hitX, float hitY, float hitZ, EnumPipePart part) {
-        if (player.world.isRemote) {
-            return EntityUtil.getWrenchHand(player) != null;
+    public boolean onPipeActivate(PlayerEntity player, HitResult trace, float hitX, float hitY, float hitZ, EnumPipePart part) {
+        var hand = buildcraft.lib.misc.EntityUtil.getWrenchHand(player);
+        if (hand == null || !pipe.getHolder().canPlayerInteract(player)) return false;
+        var stack = player.getStackInHand(hand);
+        var wrench = (buildcraft.api.tools.IToolWrench) stack.getItem();
+        if (!wrench.canWrench(player, hand, stack, trace)) return false;
+        if (!player.getWorld().isClient) {
+            setColour(DyeColor.byId((colour.getId() + (player.isSneaking() ? 15 : 1)) & 15));
+            wrench.wrenchUsed(player, hand, stack, trace);
         }
-        if (EntityUtil.getWrenchHand(player) != null) {
-            EntityUtil.activateWrench(player, trace);
-            int n = colour.getMetadata() + (player.isSneaking() ? 15 : 1);
-            colour = EnumDyeColor.byMetadata(n & 15);
-            pipe.getHolder().scheduleNetworkUpdate(PipeMessageReceiver.BEHAVIOUR);
-            return true;
-        }
-        return false;
+        return true;
     }
 
     @PipeEventHandler
@@ -99,17 +94,19 @@ public class PipeBehaviourLapis extends PipeBehaviour {
 
     @PipeEventHandler
     public static void addActions(PipeEventStatement.AddActionInternal event) {
-        Collections.addAll(event.actions, BCTransportStatements.ACTION_PIPE_COLOUR);
+        java.util.Collections.addAll(event.actions, buildcraft.transport.BCTransportStatements.ACTION_PIPE_COLOUR);
     }
 
     @PipeEventHandler
-    public void onActionActivated(PipeEventActionActivate event) {
-        if (event.action instanceof ActionPipeColor) {
-            ActionPipeColor action = ((ActionPipeColor) event.action);
-            if (this.colour != action.color) {
-                this.colour = action.color;
-                pipe.getHolder().scheduleNetworkUpdate(PipeMessageReceiver.BEHAVIOUR);
-            }
-        }
+    public void onActionActivated(buildcraft.api.transport.pipe.PipeEventActionActivate event) {
+        if (!pipe.getHolder().getPipeWorld().isClient && event.action instanceof buildcraft.transport.statements.ActionPipeColor action)
+            setColour(action.color);
+    }
+
+    private void setColour(DyeColor colour) {
+        if (this.colour == colour) return;
+        this.colour = colour;
+        pipe.getHolder().getPipeTile().markDirty();
+        pipe.getHolder().scheduleNetworkUpdate(PipeMessageReceiver.BEHAVIOUR);
     }
 }

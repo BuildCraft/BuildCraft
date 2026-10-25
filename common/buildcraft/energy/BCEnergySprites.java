@@ -1,52 +1,28 @@
 /*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ * Copyright (c) 2017 SpaceToad and the BuildCraft team.
+ * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
  */
-
 package buildcraft.energy;
 
-import net.minecraft.client.renderer.texture.TextureMap;
-import net.minecraft.util.ResourceLocation;
-
-import net.minecraftforge.client.event.TextureStitchEvent;
-import net.minecraftforge.common.MinecraftForge;
-import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
-
-import buildcraft.lib.BCLibConfig;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
+import net.fabricmc.fabric.api.blockrenderlayer.v1.BlockRenderLayerMap;
+import net.fabricmc.fabric.api.client.render.fluid.v1.FluidRenderHandlerRegistry;
+import net.fabricmc.fabric.api.client.render.fluid.v1.SimpleFluidRenderHandler;
+import net.minecraft.client.render.RenderLayer;
+import buildcraft.energy.client.sprite.AtlasSpriteFluid;
+import buildcraft.energy.client.render.GasFluidRenderHandler;
 import buildcraft.lib.fluid.BCFluid;
 
-import buildcraft.energy.client.sprite.AtlasSpriteFluid;
-
-public class BCEnergySprites {
+@Environment(EnvType.CLIENT)
+public final class BCEnergySprites {
     public static void fmlPreInit() {
-        MinecraftForge.EVENT_BUS.register(BCEnergySprites.class);
-    }
-
-    @SubscribeEvent
-    public static void onTextureStitchPre(TextureStitchEvent.Pre event) {
-        TextureMap map = event.getMap();
-
-        if (!BCLibConfig.useSwappableSprites) {
-            for (BCFluid f : BCEnergyFluids.allFluids) {
-                // So this doesn't work properly as we don't have the sprites.
-                // but that's ok as we said that these don't work if disabled ~anyway~
-                map.registerSprite(f.getStill());
-                map.registerSprite(f.getFlowing());
-            }
-            return;
-        }
-
-        ResourceLocation[][] fromSprites = new ResourceLocation[3][2];
-        for (int h = 0; h < 3; h++) {
-            fromSprites[h][0] = new ResourceLocation("buildcraftenergy:blocks/fluids/heat_" + h + "_still");
-            fromSprites[h][1] = new ResourceLocation("buildcraftenergy:blocks/fluids/heat_" + h + "_flow");
-        }
-
-        for (BCFluid f : BCEnergyFluids.allFluids) {
-            ResourceLocation[] sprites = fromSprites[f.getHeatValue()];
-            map.setTextureEntry(new AtlasSpriteFluid(f.getStill().toString(), sprites[0], f));
-            map.setTextureEntry(new AtlasSpriteFluid(f.getFlowing().toString(), sprites[1], f));
+        AtlasSpriteFluid.register();
+        for (BCFluid fluid : BCEnergyFluids.allFluids) {
+            FluidRenderHandlerRegistry.INSTANCE.register(fluid, fluid.getFlowing(),
+                fluid.isGaseous() ? new GasFluidRenderHandler(fluid.getStillTexture(), fluid.getFlowTexture())
+                    : new SimpleFluidRenderHandler(fluid.getStillTexture(), fluid.getFlowTexture()));
+            BlockRenderLayerMap.INSTANCE.putFluids(RenderLayer.getTranslucent(), fluid, fluid.getFlowing());
         }
     }
 }

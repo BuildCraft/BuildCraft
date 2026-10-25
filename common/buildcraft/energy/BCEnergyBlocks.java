@@ -6,7 +6,8 @@
 
 package buildcraft.energy;
 
-import net.minecraft.block.material.Material;
+import buildcraft.lib.compat.MaterialBC;
+import net.minecraft.block.AbstractBlock;
 
 import buildcraft.api.enums.EnumEngineType;
 import buildcraft.api.enums.EnumSpring;
@@ -31,25 +32,27 @@ public class BCEnergyBlocks {
     public static void preInit() {
 
         if (BCCoreBlocks.engine != null) {
-            BCCoreBlocks.engine.registerEngine(EnumEngineType.STONE, TileEngineStone_BC8::new);
-            BCCoreBlocks.engine.registerEngine(EnumEngineType.IRON, TileEngineIron_BC8::new);
+            BCCoreBlocks.engine.registerEngine(EnumEngineType.STONE, TileEngineStone_BC8.class);
+            BCCoreBlocks.engine.registerEngine(EnumEngineType.IRON, TileEngineIron_BC8.class);
             if (BCEnergyConfig.enableRfEngine) {
-                BCCoreBlocks.engine.registerEngine(EnumEngineType.RF, TileEngineRF::new);
+                BCCoreBlocks.engine.registerEngine(EnumEngineType.RF, TileEngineRF.class);
             }
         }
 
         if (BCEnergyConfig.enableMjDynamo) {
-            mjDynamo = HELPER.addForcedBlock(new BlockDynamoMJ(Material.IRON, "block.mj_dynamo"));
+            mjDynamo = HELPER.addForcedBlock(new BlockDynamoMJ(
+                AbstractBlock.Settings.create().mapColor(net.minecraft.block.MapColor.IRON_GRAY)
+                    .nonOpaque(), "block.mj_dynamo"));
             HELPER.addForcedItem(new ItemBlockBC_Neptune(mjDynamo));
-            HELPER.registerTile(TileDynamoMJ.class, "tile.mj_dynamo");
+            HELPER.registerTile(TileDynamoMJ.class, "tile.mj_dynamo", TileDynamoMJ::new, mjDynamo);
         }
 
         EnumSpring.OIL.liquidBlock = BCEnergyFluids.crudeOil[0].getBlock().getDefaultState();
-        EnumSpring.OIL.tileConstructor = TileSpringOil::new;
+        EnumSpring.OIL.tileConstructor = (pos, state) -> buildcraft.lib.registry.BlockEntityRegistry.create(TileSpringOil.class, pos, state);
 
-        HELPER.registerTile(TileSpringOil.class, "tile.spring.oil");
-        HELPER.registerTile(TileEngineStone_BC8.class, "tile.engine.stone");
-        HELPER.registerTile(TileEngineIron_BC8.class, "tile.engine.iron");
-        HELPER.registerTile(TileEngineRF.class, "tile.engine.rf");
+        HELPER.registerTile(TileSpringOil.class, "tile.spring.oil", TileSpringOil::new, BCCoreBlocks.spring);
+        HELPER.registerTile(TileEngineStone_BC8.class, "tile.engine.stone", TileEngineStone_BC8::new, BCCoreBlocks.engine);
+        HELPER.registerTile(TileEngineIron_BC8.class, "tile.engine.iron", TileEngineIron_BC8::new, BCCoreBlocks.engine);
+        HELPER.registerTile(TileEngineRF.class, "tile.engine.rf", TileEngineRF::new, BCCoreBlocks.engine);
     }
 }

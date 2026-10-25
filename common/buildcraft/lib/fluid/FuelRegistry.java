@@ -10,13 +10,13 @@ import java.util.Collection;
 import java.util.LinkedList;
 import java.util.List;
 
-import net.minecraftforge.fluids.FluidStack;
+import buildcraft.lib.compat.FluidStackBC;
 
 import buildcraft.api.fuels.IFuel;
 import buildcraft.api.fuels.IFuelManager;
 
-public enum FuelRegistry implements IFuelManager {
-    INSTANCE;
+public final class FuelRegistry implements IFuelManager {
+    public static final FuelRegistry INSTANCE = new FuelRegistry();
 
     private final List<IFuel> fuels = new LinkedList<>();
 
@@ -27,22 +27,22 @@ public enum FuelRegistry implements IFuelManager {
     }
 
     @Override
-    public IFuel addFuel(FluidStack fluid, long powerPerCycle, int totalBurningTime) {
+    public IFuel addFuel(FluidStackBC fluid, long powerPerCycle, int totalBurningTime) {
         return addFuel(new Fuel(fluid, powerPerCycle, totalBurningTime));
     }
 
     @Override
-    public IDirtyFuel addDirtyFuel(FluidStack fuel, long powerPerCycle, int totalBurningTime, FluidStack residue) {
+    public IDirtyFuel addDirtyFuel(FluidStackBC fuel, long powerPerCycle, int totalBurningTime, FluidStackBC residue) {
         return addFuel(new DirtyFuel(fuel, powerPerCycle, totalBurningTime, residue));
     }
 
     @Override
     public Collection<IFuel> getFuels() {
-        return fuels;
+        return java.util.Collections.unmodifiableList(fuels);
     }
 
     @Override
-    public IFuel getFuel(FluidStack fluid) {
+    public IFuel getFuel(FluidStackBC fluid) {
         if (fluid == null) {
             return null;
         }
@@ -55,19 +55,22 @@ public enum FuelRegistry implements IFuelManager {
     }
 
     public static class Fuel implements IFuel {
-        private final FluidStack fluid;
+        private final FluidStackBC fluid;
         private final long powerPerCycle;
         private final int totalBurningTime;
 
-        public Fuel(FluidStack fluid, long powerPerCycle, int totalBurningTime) {
-            this.fluid = fluid;
+        public Fuel(FluidStackBC fluid, long powerPerCycle, int totalBurningTime) {
+            if (fluid == null || fluid.getFluidVariant().isBlank() || powerPerCycle <= 0 || totalBurningTime <= 0) {
+                throw new IllegalArgumentException("Fuel needs a fluid, positive power and positive burn time");
+            }
+            this.fluid = fluid.copy();
             this.powerPerCycle = powerPerCycle;
             this.totalBurningTime = totalBurningTime;
         }
 
         @Override
-        public FluidStack getFluid() {
-            return fluid;
+        public FluidStackBC getFluid() {
+            return fluid.copy();
         }
 
         @Override
@@ -83,16 +86,17 @@ public enum FuelRegistry implements IFuelManager {
 
     public static class DirtyFuel extends Fuel implements IDirtyFuel {
 
-        private final FluidStack residue;
+        private final FluidStackBC residue;
 
-        public DirtyFuel(FluidStack fluid, long powerPerCycle, int totalBurningTime, FluidStack residue) {
+        public DirtyFuel(FluidStackBC fluid, long powerPerCycle, int totalBurningTime, FluidStackBC residue) {
             super(fluid, powerPerCycle, totalBurningTime);
-            this.residue = residue;
+            if (residue == null || residue.isEmpty()) throw new IllegalArgumentException("Empty residue");
+            this.residue = residue.copy();
         }
 
         @Override
-        public FluidStack getResidue() {
-            return residue;
+        public FluidStackBC getResidue() {
+            return residue.copy();
         }
     }
 }

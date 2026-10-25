@@ -47,7 +47,7 @@ public abstract class JsonVariableModelPart {
             }
         }
         if ("face".equals(type)) {
-            throw new AbstractMethodError("// TODO: Implement face type!");
+            throw new JsonSyntaxException("Unsupported face part: use a cuboid with one face");
         } else if ("led".equals(type)) {
             return new VariablePartLed(obj, fnCtx);
         } else if ("texture_expand".equals(type)) {
@@ -93,7 +93,7 @@ public abstract class JsonVariableModelPart {
             throw new JsonSyntaxException("Invalid expression " + expression, e);
         }
     }
-    
+
     public static <T> INodeObject<T> convertStringToObjectNode(String expression, FunctionContext context, Class<T> clazz) {
         try {
             return GenericExpressionCompiler.compileExpressionObject(clazz, expression, context);

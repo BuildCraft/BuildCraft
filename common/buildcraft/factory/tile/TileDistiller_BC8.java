@@ -1,359 +1,218 @@
 /*
- * Copyright (c) 2016 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ * Copyright (c) 2016 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0
+ * Native transactional distillation. Remake by FelixMantra.
  */
 package buildcraft.factory.tile;
 
 import java.io.IOException;
 import java.util.List;
-
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.EnumHand;
-import net.minecraft.util.ITickable;
-
-import net.minecraftforge.fluids.Fluid;
-import net.minecraftforge.fluids.FluidStack;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
-import buildcraft.api.core.EnumPipePart;
-import buildcraft.api.core.SafeTimeTracker;
-import buildcraft.api.mj.MjAPI;
-import buildcraft.api.mj.MjBattery;
-import buildcraft.api.mj.MjCapabilityHelper;
+import net.fabricmc.fabric.api.transfer.v1.context.ContainerItemContext;
+import net.fabricmc.fabric.api.transfer.v1.fluid.*;
+import net.fabricmc.fabric.api.transfer.v1.storage.Storage;
+import net.fabricmc.fabric.api.transfer.v1.storage.base.CombinedStorage;
+import net.fabricmc.fabric.api.transfer.v1.transaction.Transaction;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.entity.*;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.*;
+import net.minecraft.util.math.*;
+import buildcraft.api.mj.*;
 import buildcraft.api.recipes.BuildcraftRecipeRegistry;
-import buildcraft.api.recipes.IRefineryRecipeManager;
 import buildcraft.api.recipes.IRefineryRecipeManager.IDistillationRecipe;
-import buildcraft.api.tiles.IDebuggable;
-import buildcraft.api.tiles.TilesAPI;
-
-import buildcraft.lib.block.BlockBCBase_Neptune;
-import buildcraft.lib.expression.DefaultContexts;
-import buildcraft.lib.expression.FunctionContext;
-import buildcraft.lib.expression.node.value.NodeVariableBoolean;
-import buildcraft.lib.expression.node.value.NodeVariableLong;
-import buildcraft.lib.expression.node.value.NodeVariableObject;
-import buildcraft.lib.fluid.FluidSmoother;
-import buildcraft.lib.fluid.FluidSmoother.IFluidDataSender;
-import buildcraft.lib.fluid.Tank;
-import buildcraft.lib.gui.help.ElementHelpInfo;
+import buildcraft.api.tiles.*;
+import buildcraft.lib.compat.FluidStackBC;
+import buildcraft.lib.fluid.*;
 import buildcraft.lib.misc.AdvancementUtil;
-import buildcraft.lib.misc.CapUtil;
-import buildcraft.lib.misc.FluidUtilBC;
-import buildcraft.lib.misc.LocaleUtil;
-import buildcraft.lib.misc.data.AverageLong;
 import buildcraft.lib.misc.data.IdAllocator;
-import buildcraft.lib.misc.data.ModelVariableData;
-import buildcraft.lib.mj.MjBatteryReceiver;
 import buildcraft.lib.net.PacketBufferBC;
-import buildcraft.lib.tile.TileBC_Neptune;
+import buildcraft.lib.tile.*;
 
-import buildcraft.core.BCCoreConfig;
-import buildcraft.factory.BCFactoryBlocks;
-import buildcraft.factory.BCFactoryGuis;
-
-public class TileDistiller_BC8 extends TileBC_Neptune implements ITickable, IDebuggable {
-    public static final FunctionContext MODEL_FUNC_CTX;
-    private static final NodeVariableObject<EnumFacing> MODEL_FACING;
-    private static final NodeVariableBoolean MODEL_ACTIVE;
-    private static final NodeVariableLong MODEL_POWER_AVG;
-    private static final NodeVariableLong MODEL_POWER_MAX;
-
+/** Horizontal input, gas above and liquid below; all three changes share one transaction. */
+public class TileDistiller_BC8 extends TileBC_Neptune
+        implements TickingBlockEntity, IDebuggable, IHasWork, IMjReceiver, IMjReadable {
     public static final IdAllocator IDS = TileBC_Neptune.IDS.makeChild("Distiller");
-    public static final int NET_TANK_IN = IDS.allocId("TANK_IN");
-    public static final int NET_TANK_GAS_OUT = IDS.allocId("TANK_GAS_OUT");
-    public static final int NET_TANK_LIQUID_OUT = IDS.allocId("TANK_LIQUID_OUT");
+    public static final long MAX_MJ_PER_TICK = 6 * MjAPI.MJ, CAPACITY = 1024 * MjAPI.MJ;
+    public final DistilleryTank tankIn, tankGasOut, tankLiquidOut;
+    private final Storage<FluidVariant> input, gasOutput, liquidOutput, combined;
+    private long storedPower, distillPower;
+    private NbtCompound paidRecipe = new NbtCompound();
+    private boolean changed = true;
+    public boolean isActive;
 
-    static {
-        MODEL_FUNC_CTX = DefaultContexts.createWithAll();
-        MODEL_FACING = MODEL_FUNC_CTX.putVariableObject("direction", EnumFacing.class);
-        MODEL_POWER_AVG = MODEL_FUNC_CTX.putVariableLong("power_average");
-        MODEL_POWER_MAX = MODEL_FUNC_CTX.putVariableLong("power_max");
-        MODEL_ACTIVE = MODEL_FUNC_CTX.putVariableBoolean("active");
+    public TileDistiller_BC8(BlockEntityType<?> type, BlockPos pos, BlockState state) {
+        super(type, pos, state);
+        tankIn = tankManager.add(new DistilleryTank("tankIn", false));
+        tankIn.setFilter(fluid -> recipeFor(fluid) != null);
+        tankGasOut = tankManager.add(new DistilleryTank("tankGasOut", true));
+        tankLiquidOut = tankManager.add(new DistilleryTank("tankLiquidOut", true));
+        input = new FluidStorageAccess(tankIn.getStorage(), true, false);
+        gasOutput = new FluidStorageAccess(tankGasOut.getStorage(), false, true);
+        liquidOutput = new FluidStorageAccess(tankLiquidOut.getStorage(), false, true);
+        combined = new CombinedStorage<>(List.of(input, gasOutput, liquidOutput));
+        caps.addProvider(new MjCapabilityHelper(this));
     }
 
-    public static final long MAX_MJ_PER_TICK = 6 * MjAPI.MJ;
-
-    public final Tank tankIn = new Tank("in", 4 * Fluid.BUCKET_VOLUME, this, this::isDistillableFluid);
-    public final Tank tankGasOut = new Tank("gasOut", 4 * Fluid.BUCKET_VOLUME, this);
-    public final Tank tankLiquidOut = new Tank("liquidOut", 4 * Fluid.BUCKET_VOLUME, this);
-
-    private final MjBattery mjBattery = new MjBattery(1024 * MjAPI.MJ);
-
-    public final FluidSmoother smoothedTankIn;
-    public final FluidSmoother smoothedTankGasOut;
-    public final FluidSmoother smoothedTankLiquidOut;
-
-    /** The model variables, used to keep track of the various state-based variables. */
-    public final ModelVariableData clientModelData = new ModelVariableData();
-
-    private IDistillationRecipe currentRecipe;
-    private long distillPower = 0;
-    private boolean hasWork, isActive = false;
-    private final AverageLong powerAvg = new AverageLong(100);
-    private final SafeTimeTracker updateTracker = new SafeTimeTracker(BCCoreConfig.networkUpdateRate, 2);
-    private boolean changedSinceNetUpdate = true;
-
-    private long powerAvgClient;
-
-    public TileDistiller_BC8() {
-        tankIn.setCanDrain(false);
-        tankGasOut.setCanFill(false);
-        tankLiquidOut.setCanFill(false);
-
-        tankIn.helpInfo = new ElementHelpInfo(
-            "buildcraft.help.distiller.tank_in.title", 0xFF_e2_63_63, Tank.DEFAULT_HELP_KEY,
-            "buildcraft.help.distiller.tank_in.desc"
-        );
-        tankGasOut.helpInfo = new ElementHelpInfo(
-            "buildcraft.help.distiller.tank_gas_out.title", 0xFF_e4_e4_00, Tank.DEFAULT_HELP_KEY,
-            "buildcraft.help.distiller.tank_gas_out.desc"
-        );
-        tankLiquidOut.helpInfo = new ElementHelpInfo(
-            "buildcraft.help.distiller.tank_liquid_out.title", 0xFF_b5_00_ff, Tank.DEFAULT_HELP_KEY,
-            "buildcraft.help.distiller.tank_liquid_out.desc"
-        );
-
-        tankManager.add(tankIn);
-        tankManager.add(tankGasOut);
-        tankManager.add(tankLiquidOut);
-
-        smoothedTankIn = new FluidSmoother(createSender(NET_TANK_IN), tankIn);
-        smoothedTankGasOut = new FluidSmoother(createSender(NET_TANK_GAS_OUT), tankGasOut);
-        smoothedTankLiquidOut = new FluidSmoother(createSender(NET_TANK_LIQUID_OUT), tankLiquidOut);
-
-        caps.addCapabilityInstance(CapUtil.CAP_FLUIDS, tankIn, EnumPipePart.HORIZONTALS);
-        caps.addCapabilityInstance(CapUtil.CAP_FLUIDS, tankGasOut, EnumPipePart.UP);
-        caps.addCapabilityInstance(CapUtil.CAP_FLUIDS, tankLiquidOut, EnumPipePart.DOWN);
-        caps.addCapabilityInstance(TilesAPI.CAP_HAS_WORK, () -> hasWork, EnumPipePart.VALUES);
-        caps.addProvider(new MjCapabilityHelper(new MjBatteryReceiver(mjBattery)));
-    }
-
-    private IFluidDataSender createSender(int netId) {
-        return writer -> createAndSendMessage(netId, writer);
-    }
-
-    private boolean isDistillableFluid(FluidStack fluid) {
-        IRefineryRecipeManager manager = BuildcraftRecipeRegistry.refineryRecipes;
-        IDistillationRecipe recipe = manager.getDistillationRegistry().getRecipeForInput(fluid);
-        return recipe != null;
-    }
-
-    @Override
-    public NBTTagCompound writeToNBT(NBTTagCompound nbt) {
-        super.writeToNBT(nbt);
-        nbt.setTag("tanks", tankManager.serializeNBT());
-        nbt.setTag("battery", mjBattery.serializeNBT());
-        nbt.setLong("distillPower", distillPower);
-        powerAvg.writeToNbt(nbt, "powerAvg");
-        return nbt;
-    }
-
-    @Override
-    public void readFromNBT(NBTTagCompound nbt) {
-        // TODO: remove in next version
-        NBTTagCompound tanksTag = nbt.getCompoundTag("tanks");
-        if (tanksTag.hasKey("out_gas")) {
-            tanksTag.setTag("gasOut", tanksTag.getTag("out_gas"));
+    /** Manual access can recover input, but cannot fill an output tank. */
+    public final class DistilleryTank extends Tank {
+        private final boolean output;
+        private FluidStackBC visible = FluidStackBC.EMPTY;
+        DistilleryTank(String name, boolean output) { super(name, 4000, TileDistiller_BC8.this); this.output = output; }
+        @Override protected boolean interact(ContainerItemContext context, PlayerEntity player) {
+            return FluidTransfers.interact(new FluidStorageAccess(getStorage(), !output, true), context, player);
         }
-        if (tanksTag.hasKey("out_liquid")) {
-            tanksTag.setTag("liquidOut", tanksTag.getTag("out_liquid"));
-        }
-        super.readFromNBT(nbt);
-        tankManager.deserializeNBT(nbt.getCompoundTag("tanks"));
-        // TODO: remove in next version
-        if (nbt.hasKey("mjBattery")) {
-            nbt.setTag("battery", nbt.getTag("mjBattery"));
-        }
-        mjBattery.deserializeNBT(nbt.getCompoundTag("battery"));
-        distillPower = nbt.getLong("distillPower");
-        powerAvg.readFromNbt(nbt, "powerAvg");
+        @Override protected void onContentsChanged() { super.onContentsChanged(); changed = true; }
+        @Override public FluidStackBC getFluidForRender() { return visible.isEmpty() ? null : visible; }
+        @Override public int getClientAmount() { return (int) visible.getAmountMB(); }
     }
 
-    @Override
-    public void writePayload(int id, PacketBufferBC buffer, Side side) {
-        super.writePayload(id, buffer, side);
-        if (side == Side.SERVER) {
-            if (id == NET_RENDER_DATA) {
-                writePayload(NET_TANK_IN, buffer, side);
-                writePayload(NET_TANK_GAS_OUT, buffer, side);
-                writePayload(NET_TANK_LIQUID_OUT, buffer, side);
-                buffer.writeBoolean(isActive);
-                powerAvgClient = powerAvg.getAverageLong();
-                final long div = MjAPI.MJ / 2;
-                powerAvgClient = Math.round(powerAvgClient / (double) div) * div;
-                buffer.writeLong(powerAvgClient);
-            } else if (id == NET_TANK_IN) {
-                smoothedTankIn.writeInit(buffer);
-            } else if (id == NET_TANK_GAS_OUT) {
-                smoothedTankGasOut.writeInit(buffer);
-            } else if (id == NET_TANK_LIQUID_OUT) {
-                smoothedTankLiquidOut.writeInit(buffer);
-            } else if (id == NET_GUI_DATA || id == NET_GUI_TICK) {
-                tankManager.writeData(buffer);
-            }
-        }
+    private static IDistillationRecipe recipeFor(FluidStackBC input) {
+        var manager = BuildcraftRecipeRegistry.refineryRecipes;
+        if (manager == null || input == null || input.isEmpty()) return null;
+        var recipe = manager.getDistillationRegistry().getRecipeForInput(input);
+        return valid(recipe) ? recipe : null;
     }
-
-    @Override
-    public void readPayload(int id, PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
-        super.readPayload(id, buffer, side, ctx);
-        if (side == Side.CLIENT) {
-            if (id == NET_RENDER_DATA) {
-                readPayload(NET_TANK_IN, buffer, side, ctx);
-                readPayload(NET_TANK_GAS_OUT, buffer, side, ctx);
-                readPayload(NET_TANK_LIQUID_OUT, buffer, side, ctx);
-
-                smoothedTankIn.resetSmoothing(getWorld());
-                smoothedTankGasOut.resetSmoothing(getWorld());
-                smoothedTankLiquidOut.resetSmoothing(getWorld());
-
-                isActive = buffer.readBoolean();
-                powerAvgClient = buffer.readLong();
-            } else if (id == NET_TANK_IN) {
-                smoothedTankIn.handleMessage(getWorld(), buffer);
-            } else if (id == NET_TANK_GAS_OUT) {
-                smoothedTankGasOut.handleMessage(getWorld(), buffer);
-            } else if (id == NET_TANK_LIQUID_OUT) {
-                smoothedTankLiquidOut.handleMessage(getWorld(), buffer);
-            } else if (id == NET_GUI_DATA || id == NET_GUI_TICK) {
-                tankManager.readData(buffer);
-            }
-        }
+    private static boolean valid(IDistillationRecipe recipe) {
+        return recipe != null && recipe.powerRequired() > 0 && recipe.powerRequired() <= CAPACITY
+            && valid(recipe.in()) && valid(recipe.outGas()) && valid(recipe.outLiquid());
     }
-
-    public static void setClientModelVariablesForItem() {
-        DefaultContexts.RENDER_PARTIAL_TICKS.value = 1;
-        MODEL_ACTIVE.value = false;
-        MODEL_POWER_AVG.value = 0;
-        MODEL_POWER_MAX.value = 6;
-        MODEL_FACING.value = EnumFacing.WEST;
+    private static boolean valid(FluidStackBC fluid) {
+        return fluid != null && !fluid.isEmpty() && fluid.amount <= 4 * FluidConstants.BUCKET;
     }
-
-    public void setClientModelVariables(float partialTicks) {
-        DefaultContexts.RENDER_PARTIAL_TICKS.value = partialTicks;
-
-        MODEL_ACTIVE.value = isActive;
-        MODEL_POWER_AVG.value = powerAvgClient / MjAPI.MJ;
-        MODEL_POWER_MAX.value = MAX_MJ_PER_TICK / MjAPI.MJ;
-        MODEL_FACING.value = EnumFacing.WEST;
-
-        IBlockState state = world.getBlockState(pos);
-        if (state.getBlock() == BCFactoryBlocks.distiller) {
-            MODEL_FACING.value = state.getValue(BlockBCBase_Neptune.PROP_FACING);
-        }
+    private static NbtCompound signature(IDistillationRecipe recipe) {
+        NbtCompound tag = new NbtCompound();
+        tag.put("input", recipe.in().toNbt());
+        tag.put("gas", recipe.outGas().toNbt());
+        tag.put("liquid", recipe.outLiquid().toNbt());
+        tag.putLong("power", recipe.powerRequired());
+        return tag;
     }
-
-    @Override
-    public boolean onActivated(EntityPlayer player, EnumHand hand, EnumFacing facing, float hitX, float hitY,
-        float hitZ) {
-
-        if (super.onActivated(player, hand, facing, hitX, hitY, hitZ)) {
+    private boolean process(IDistillationRecipe recipe, boolean commit) {
+        if (!valid(recipe)) return false;
+        try (Transaction tx = Transaction.openOuter()) {
+            FluidStackBC in = recipe.in(), gas = recipe.outGas(), liquid = recipe.outLiquid();
+            if (tankIn.getStorage().extract(in.getFluidVariant(), in.amount, tx) != in.amount
+                || tankGasOut.getStorage().insert(gas.getFluidVariant(), gas.amount, tx) != gas.amount
+                || tankLiquidOut.getStorage().insert(liquid.getFluidVariant(), liquid.amount, tx) != liquid.amount)
+                return false;
+            if (commit) tx.commit();
             return true;
         }
-
-        if (!world.isRemote) {
-            BCFactoryGuis.DISTILLER.openGUI(player, pos);
+    }
+    private void refund() {
+        if (distillPower > 0) { storedPower += distillPower; distillPower = 0; markDirty(); }
+        paidRecipe = new NbtCompound();
+    }
+    @Override public void tick() {
+        if (world == null || world.isClient || !isStorageAvailable()) return;
+        boolean wasActive = isActive;
+        isActive = false;
+        var recipe = recipeFor(tankIn.getFluid());
+        if (recipe == null || !process(recipe, false)) {
+            refund();
+        } else {
+            NbtCompound signature = signature(recipe);
+            if (!paidRecipe.equals(signature) || distillPower > recipe.powerRequired()) { refund(); paidRecipe = signature; }
+            // Original throughput ramps up with the reservoir, reaching 6 MJ/t at half capacity.
+            long max = Math.min(MAX_MJ_PER_TICK,
+                MAX_MJ_PER_TICK * (storedPower + MAX_MJ_PER_TICK) / (CAPACITY / 2));
+            long consumed = Math.min(storedPower, Math.min(max, recipe.powerRequired() - distillPower));
+            storedPower -= consumed;
+            distillPower += consumed;
+            isActive = consumed > 0;
+            if (distillPower == recipe.powerRequired() && process(recipe, true)) {
+                distillPower = 0;
+                paidRecipe = new NbtCompound();
+                isActive = true;
+                AdvancementUtil.unlockAdvancement((ServerWorld) world, getOwner().getId(),
+                    new Identifier("buildcraftfactory", "refining"));
+            }
+            if (consumed > 0 || isActive) markDirty();
         }
-
+        changed |= wasActive != isActive;
+        if (changed && world.getTime() % 10 == 0) { changed = false; sendNetworkUpdate(NET_RENDER_DATA); }
+    }
+    @Override public boolean hasWork() {
+        return isStorageAvailable() && world != null && !world.isClient && process(recipeFor(tankIn.getFluid()), false);
+    }
+    @Override public Storage<FluidVariant> getFluidStorage(Direction side) {
+        return side == null ? combined : side == Direction.UP ? gasOutput : side == Direction.DOWN ? liquidOutput : input;
+    }
+    @Override public long getPowerRequested() { return isStorageAvailable() ? CAPACITY - storedPower - distillPower : 0; }
+    @Override public long receivePower(long power, boolean simulate) {
+        if (power < 0) throw new IllegalArgumentException("Negative MJ");
+        if (!isStorageAvailable() || world == null || world.isClient) return power;
+        long accepted = Math.min(power, getPowerRequested());
+        if (!simulate && accepted > 0) { storedPower += accepted; markDirty(); }
+        return power - accepted;
+    }
+    @Override public boolean canConnect(IMjConnector other) { return isStorageAvailable(); }
+    @Override public long getStored() { return isStorageAvailable() ? storedPower + distillPower : 0; }
+    @Override public long getCapacity() { return CAPACITY; }
+    public long getStoredPower() { return storedPower; }
+    public long getDistillPower() { return distillPower; }
+    public int getProgressScaled() {
+        var recipe = recipeFor(tankIn.getFluid());
+        return recipe == null ? 0 : (int) Math.min(10000, distillPower * 10000 / recipe.powerRequired());
+    }
+    public boolean isActive() { return isActive; }
+    @Override public boolean onActivated(PlayerEntity player, Hand hand, Direction facing, float x, float y, float z) {
+        if (!canInteractWith(player)) return false;
+        if (!player.getStackInHand(hand).isEmpty()) {
+            var context = ContainerItemContext.ofPlayerHand(player, hand);
+            var access = facing == Direction.UP ? gasOutput : facing == Direction.DOWN ? liquidOutput : input;
+            if (world.isClient && context.find(FluidStorage.ITEM) != null) return true;
+            if (FluidTransfers.interact(access, player.isCreative()
+                ? ContainerItemContext.forCreativeInteraction(player, player.getStackInHand(hand)) : context, player)) return true;
+        }
+        if (!world.isClient) buildcraft.factory.BCFactoryScreens.openDistiller(player, this);
         return true;
     }
-
-    public boolean isActive() {
-        return isActive;
+    @Override public void writeNbt(NbtCompound nbt) {
+        super.writeNbt(nbt);
+        NbtCompound battery = new NbtCompound(); battery.putLong("stored", storedPower);
+        nbt.put("battery", battery); nbt.putLong("distillPower", distillPower);
+        nbt.put("paidRecipe", paidRecipe.copy());
     }
-
-    @Override
-    public void update() {
-        smoothedTankIn.tick(getWorld());
-        smoothedTankGasOut.tick(getWorld());
-        smoothedTankLiquidOut.tick(getWorld());
-        if (world.isRemote) {
-            setClientModelVariables(1);
-            clientModelData.tick();
-            return;
-        }
-        powerAvg.tick();
-        changedSinceNetUpdate |= powerAvgClient != powerAvg.getAverageLong();
-
-        currentRecipe =
-            BuildcraftRecipeRegistry.refineryRecipes.getDistillationRegistry().getRecipeForInput(tankIn.getFluid());
-        if (currentRecipe == null) {
-            mjBattery.addPowerChecking(distillPower, false);
-            distillPower = 0;
-            isActive = false;
-            hasWork = false;
-        } else {
-            FluidStack reqIn = currentRecipe.in();
-            FluidStack outLiquid = currentRecipe.outLiquid();
-            FluidStack outGas = currentRecipe.outGas();
-
-            FluidStack potentialIn = tankIn.drainInternal(reqIn, false);
-            boolean canExtract = reqIn.isFluidStackIdentical(potentialIn);
-
-            boolean canFillLiquid = tankLiquidOut.fillInternal(outLiquid, false) == outLiquid.amount;
-            boolean canFillGas = tankGasOut.fillInternal(outGas, false) == outGas.amount;
-
-            if (canExtract && canFillLiquid && canFillGas) {
-                hasWork = true;
-                long max = MAX_MJ_PER_TICK;
-                max *= mjBattery.getStored() + max;
-                max /= mjBattery.getCapacity() / 2;
-                max = Math.min(max, MAX_MJ_PER_TICK);
-                long powerReq = currentRecipe.powerRequired();
-                long power = mjBattery.extractPower(0, max);
-                powerAvg.push(max);
-                distillPower += power;
-                isActive = power > 0;
-                if (distillPower >= powerReq) {
-                    isActive = true;
-                    distillPower -= powerReq;
-                    tankIn.drainInternal(reqIn, true);
-                    tankGasOut.fillInternal(outGas, true);
-                    tankLiquidOut.fillInternal(outLiquid, true);
-                }
-            } else {
-                hasWork = false;
-                mjBattery.addPowerChecking(distillPower, false);
-                distillPower = 0;
-                isActive = false;
+    @Override public void readFromNBT(NbtCompound nbt) {
+        super.readFromNBT(nbt);
+        storedPower = Math.max(0, Math.min(CAPACITY, nbt.getCompound("battery").getLong("stored")));
+        distillPower = Math.max(0, Math.min(CAPACITY - storedPower, nbt.getLong("distillPower")));
+        paidRecipe = nbt.getCompound("paidRecipe").copy();
+        changed = true;
+    }
+    @Override public IdAllocator getIdAllocator() { return IDS; }
+    @Override public void writePayload(int id, PacketBufferBC buffer, NetSide side) {
+        super.writePayload(id, buffer, side);
+        if (side == NetSide.SERVER && (id == NET_RENDER_DATA || id == NET_GUI_TICK)) {
+            for (Tank tank : List.of(tankIn, tankGasOut, tankLiquidOut)) {
+                tank.getStorage().getResource().toPacket(buffer);
+                buffer.writeLong(tank.getStorage().getAmount());
             }
-        }
-
-        if (changedSinceNetUpdate && updateTracker.markTimeIfDelay(world)) {
-            powerAvgClient = powerAvg.getAverageLong();
-            sendNetworkUpdate(NET_RENDER_DATA);
-            changedSinceNetUpdate = false;
+            buffer.writeBoolean(isActive);
         }
     }
-
-    @Override
-    public void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
-        left.add("In = " + tankIn.getDebugString());
-        left.add("GasOut = " + tankGasOut.getDebugString());
-        left.add("LiquidOut = " + tankLiquidOut.getDebugString());
-        left.add("Battery = " + mjBattery.getDebugString());
-        left.add("Progress = " + MjAPI.formatMj(distillPower));
-        left.add("Rate = " + LocaleUtil.localizeMjFlow(powerAvgClient));
-        left.add("CurrRecipe = " + currentRecipe);
+    @Override public void readPayload(int id, PacketBufferBC buffer, NetSide side, Object ctx) throws IOException {
+        super.readPayload(id, buffer, side, ctx);
+        if (side == NetSide.CLIENT && (id == NET_RENDER_DATA || id == NET_GUI_TICK)) {
+            FluidStackBC[] values = new FluidStackBC[3];
+            for (int i = 0; i < 3; i++) {
+                FluidVariant fluid = FluidVariant.fromPacket(buffer);
+                long amount = buffer.readLong();
+                if (amount < 0 || amount > 4 * FluidConstants.BUCKET || fluid.isBlank() != (amount == 0))
+                    throw new IOException("Invalid distillery tank");
+                values[i] = FluidStackBC.of(fluid, amount);
+            }
+            boolean active = buffer.readBoolean();
+            tankIn.visible = values[0]; tankGasOut.visible = values[1]; tankLiquidOut.visible = values[2];
+            isActive = active;
+        }
     }
-
-    @SideOnly(Side.CLIENT)
-    @Override
-    public void getClientDebugInfo(List<String> left, List<String> right, EnumFacing side) {
-        setClientModelVariables(1);
-        left.add("Model Variables:");
-        left.add("  facing = " + MODEL_FACING.value);
-        left.add("  active = " + MODEL_ACTIVE.value);
-        left.add("  power_average = " + MODEL_POWER_AVG.value);
-        left.add("  power_max = " + MODEL_POWER_MAX.value);
-        left.add("Current Model Variables:");
-        clientModelData.refresh();
-        clientModelData.addDebugInfo(left);
+    @Override public void getDebugInfo(List<String> left, List<String> right, Direction side) {
+        left.add("Input = " + tankIn.getDebugString());
+        left.add("Gas = " + tankGasOut.getDebugString());
+        left.add("Liquid = " + tankLiquidOut.getDebugString());
+        left.add("MJ reservoir = " + storedPower + "; paid = " + distillPower);
     }
 }

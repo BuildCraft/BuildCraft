@@ -1,103 +1,87 @@
 /*
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+ * You can obtain a copy at https://mozilla.org/MPL/2.0/.
  */
-
 package buildcraft.lib.client.sprite;
 
-import org.lwjgl.opengl.GL11;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.texture.NativeImage;
+import net.minecraft.client.texture.NativeImageBackedTexture;
+import net.minecraft.util.Identifier;
+import buildcraft.lib.gui.GuiDrawContext;
 
-import net.minecraft.client.renderer.BufferBuilder;
-import net.minecraft.client.renderer.GlStateManager;
-import net.minecraft.client.renderer.Tessellator;
-import net.minecraft.client.renderer.texture.DynamicTexture;
-import net.minecraft.util.math.MathHelper;
-
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
-@SideOnly(Side.CLIENT)
-public class DynamicTextureBC {
+/** CPU pixels in ARGB, uploaded lazily to a native, owned Minecraft texture. */
+public final class DynamicTextureBC implements AutoCloseable {
     public final int width, height;
-    private final int[] colorMap;
-    private final int widthPow2, heightPow2;
+    private NativeImage image;
+    private NativeImageBackedTexture texture;
+    private Identifier id;
+    private boolean dirty = true;
 
-    private DynamicTexture dynamicTexture;
-
-    public DynamicTextureBC(int iWidth, int iHeight) {
-        width = iWidth;
-        height = iHeight;
-        widthPow2 = MathHelper.smallestEncompassingPowerOfTwo(iWidth);
-        heightPow2 = MathHelper.smallestEncompassingPowerOfTwo(iHeight);
-        dynamicTexture = new DynamicTexture(widthPow2, heightPow2);
-        colorMap = dynamicTexture.getTextureData();
+    public DynamicTextureBC(int width, int height) {
+        if (width <= 0 || height <= 0) throw new IllegalArgumentException("Texture dimensions must be positive");
+        this.width = width;
+        this.height = height;
+        image = new NativeImage(width, height, true);
     }
 
     public void setColord(int x, int y, double r, double g, double b, double a) {
-        int a2 = (int) (a * 255.0F);
-        int r2 = (int) (r * 255.0F);
-        int g2 = (int) (g * 255.0F);
-        int b2 = (int) (b * 255.0F);
-        setColor(x, y, a2 << 24 | r2 << 16 | g2 << 8 | b2);
+        setColori(x, y, channel(r), channel(g), channel(b), channel(a));
     }
+
+    private static int channel(double v) { return (int) Math.round(Math.max(0, Math.min(1, v)) * 255); }
+    private static int clamp(int v) { return Math.max(0, Math.min(255, v)); }
 
     public void setColori(int x, int y, int r, int g, int b, int a) {
-        setColor(x, y, (a & 255) << 24 | (r & 255) << 16 | (g & 255) << 8 | (b & 255));
+        setColor(x, y, clamp(a) << 24 | clamp(r) << 16 | clamp(g) << 8 | clamp(b));
     }
 
-    public void setColor(int x, int y, int color, float alpha) {
-        int a = (int) (alpha * 255.0F);
-
-        setColor(x, y, a << 24 | (color & 0xFF_FF_FF));
+    public void setColor(int x, int y, int argb) {
+        ensureOpen();
+        image.setColor(x, y, swapRedBlue(argb));
+        dirty = true;
     }
 
-    public void setColor(int x, int y, int color) {
-        colorMap[x + y * widthPow2] = color;
+    public int getColor(int x, int y) {
+        ensureOpen();
+        return swapRedBlue(image.getColor(x, y));
     }
 
-    public void updateTexture() {
-        dynamicTexture.updateDynamicTexture();
+    private static int swapRedBlue(int color) {
+        return color & 0xFF00FF00 | (color & 0xFF) << 16 | (color >>> 16 & 0xFF);
     }
 
-    public void bindGlTexture() {
-        GlStateManager.bindTexture(dynamicTexture.getGlTextureId());
+    public void upload() {
+        ensureOpen();
+        if (texture == null) {
+            texture = new NativeImageBackedTexture(image);
+            id = MinecraftClient.getInstance().getTextureManager().registerDynamicTexture("buildcraft_gui", texture);
+        } else if (dirty) texture.upload();
+        dirty = false;
     }
 
-    public void deleteGlTexture() {
-        dynamicTexture.deleteGlTexture();
+    public void draw(int x, int y, int z, int u, int v, int drawWidth, int drawHeight) {
+        var context = GuiDrawContext.current();
+        context.draw();
+        upload();
+        com.mojang.blaze3d.systems.RenderSystem.enableBlend();
+        com.mojang.blaze3d.systems.RenderSystem.defaultBlendFunc();
+        context.drawTexture(id, x, y, z, u, v, drawWidth, drawHeight, width, height);
     }
 
-    public void draw(int screenX, int screenY, float zLevel) {
-        draw(screenX, screenY, zLevel, 0, 0, width, height);
+    public void delete() { close(); }
+
+    @Override public void close() {
+        if (image == null) return;
+        if (id != null) MinecraftClient.getInstance().getTextureManager().destroyTexture(id);
+        else image.close();
+        image = null;
+        texture = null;
+        id = null;
     }
 
-    public float getMaxU() {
-        return width / (float) widthPow2;
-    }
-
-    public float getMaxV() {
-        return height / (float) heightPow2;
-    }
-    
-    public void draw(int screenX, int screenY, float zLevel, int clipX, int clipY, int clipWidth, int clipHeight) {
-        updateTexture();
-
-        float f = 1F / widthPow2;
-        float f1 = 1F / heightPow2;
-        Tessellator tessellator = Tessellator.getInstance();
-        BufferBuilder bb = tessellator.getBuffer();
-        bb.begin(GL11.GL_QUADS, bb.getVertexFormat());
-        vertexUV(bb, screenX + 0, screenY + clipHeight, zLevel, (clipX + 0) * f, (clipY + clipHeight) * f1);
-        vertexUV(bb, screenX + clipWidth, screenY + clipHeight, zLevel, (clipX + clipWidth) * f, (clipY + clipHeight) * f1);
-        vertexUV(bb, screenX + clipWidth, screenY + 0, zLevel, (clipX + clipWidth) * f, (clipY + 0) * f1);
-        vertexUV(bb, screenX + 0, screenY + 0, zLevel, (clipX + 0) * f, (clipY + 0) * f1);
-        tessellator.draw();
-    }
-
-    private static void vertexUV(BufferBuilder bb, double x, double y, double z, double u, double v) {
-        bb.pos(x, y, z);
-        bb.tex(u, v);
-        bb.endVertex();
+    private void ensureOpen() {
+        if (image == null) throw new IllegalStateException("Texture has been closed");
     }
 }

@@ -1,29 +1,17 @@
 package buildcraft.lib.command;
 
-import net.minecraft.command.CommandBase;
-import net.minecraft.command.CommandException;
-import net.minecraft.command.ICommandSender;
-import net.minecraft.server.MinecraftServer;
-import net.minecraft.util.text.TextComponentString;
+import com.mojang.brigadier.context.CommandContext;
+import net.minecraft.server.command.ServerCommandSource;
+import net.minecraft.text.ClickEvent;
+import net.minecraft.text.Text;
+import net.minecraft.util.Formatting;
 
-public class CommandChangelog extends CommandBase {
-    @Override
-    public String getName() {
-        return "changelog";
-    }
-
-    @Override
-    public String getUsage(ICommandSender sender) {
-        return "command.buildcraft.buildcraft.changelog.help";
-    }
-
-    @Override
-    public int getRequiredPermissionLevel() {
-        return 0;
-    }
-
-    @Override
-    public void execute(MinecraftServer server, ICommandSender sender, String[] args) throws CommandException {
-        sender.sendMessage(new TextComponentString("TODO: Implement this!"));
+public final class CommandChangelog {
+    private CommandChangelog() {}
+    public static int execute(CommandContext<ServerCommandSource> ctx) {
+        String url = "https://github.com/MantraChen/BuildCraft-Fabric/commits/main/";
+        ctx.getSource().sendFeedback(() -> Text.literal(url).formatted(Formatting.AQUA, Formatting.UNDERLINE)
+            .styled(style -> style.withClickEvent(new ClickEvent(ClickEvent.Action.OPEN_URL, url))), false);
+        return 1;
     }
 }

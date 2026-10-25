@@ -2,118 +2,62 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
-
 package buildcraft.transport;
 
-import net.minecraft.client.renderer.block.model.IBakedModel;
-import net.minecraft.client.renderer.block.model.ModelResourceLocation;
-import net.minecraft.util.EnumFacing;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
 
-import net.minecraftforge.client.event.ModelBakeEvent;
-import net.minecraftforge.common.MinecraftForge;
-import net.minecraftforge.fml.client.registry.ClientRegistry;
-import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
-
-import buildcraft.api.transport.pipe.PipeApiClient;
-import buildcraft.api.transport.pluggable.IPluggableStaticBaker;
-
-import buildcraft.lib.client.model.ModelHolderStatic;
-import buildcraft.lib.client.model.ModelHolderVariable;
-import buildcraft.lib.client.model.ModelPluggableItem;
-import buildcraft.lib.client.model.MutableQuad;
-import buildcraft.lib.client.model.plug.PlugBakerSimple;
-import buildcraft.lib.expression.DefaultContexts;
-import buildcraft.lib.expression.FunctionContext;
-import buildcraft.lib.expression.node.value.NodeVariableObject;
-import buildcraft.lib.misc.RenderUtil;
-
-import buildcraft.transport.client.PipeBlockColours;
-import buildcraft.transport.client.model.ModelPipe;
-import buildcraft.transport.client.model.ModelPipeItem;
-import buildcraft.transport.client.model.key.KeyPlugBlocker;
-import buildcraft.transport.client.model.key.KeyPlugPowerAdaptor;
-import buildcraft.transport.client.render.PipeBehaviourRendererStripes;
-import buildcraft.transport.client.render.PipeFlowRendererFluids;
-import buildcraft.transport.client.render.PipeFlowRendererItems;
-import buildcraft.transport.client.render.PipeFlowRendererPower;
-import buildcraft.transport.client.render.PipeFlowRendererRf;
-import buildcraft.transport.client.render.RenderPipeHolder;
-import buildcraft.transport.pipe.behaviour.PipeBehaviourStripes;
-import buildcraft.transport.pipe.flow.PipeFlowFluids;
-import buildcraft.transport.pipe.flow.PipeFlowItems;
-import buildcraft.transport.pipe.flow.PipeFlowPower;
-import buildcraft.transport.pipe.flow.PipeFlowRedstoneFlux;
-import buildcraft.transport.tile.TilePipeHolder;
-
+// Native pipe model baking. Pluggable models are restored separately.
+@Environment(EnvType.CLIENT)
 public class BCTransportModels {
-    public static final ModelHolderStatic BLOCKER;
-    public static final ModelHolderStatic POWER_ADAPTER;
-
-    private static final ModelHolderVariable STRIPES;
-    private static final NodeVariableObject<EnumFacing> STRIPES_DIRECTION;
-
-    public static final IPluggableStaticBaker<KeyPlugBlocker> BAKER_PLUG_BLOCKER;
-    public static final IPluggableStaticBaker<KeyPlugPowerAdaptor> BAKER_PLUG_POWER_ADAPTOR;
-
-    static {
-        BLOCKER = getStaticModel("plugs/blocker");
-        POWER_ADAPTER = getStaticModel("plugs/power_adapter");
-
-        BAKER_PLUG_BLOCKER = new PlugBakerSimple<>(BLOCKER::getCutoutQuads);
-        BAKER_PLUG_POWER_ADAPTOR = new PlugBakerSimple<>(POWER_ADAPTER::getCutoutQuads);
-
-        {
-            FunctionContext fnCtx = DefaultContexts.createWithAll();
-            STRIPES_DIRECTION = fnCtx.putVariableObject("side", EnumFacing.class);
-            STRIPES = getModel("pipes/stripes", fnCtx);
-        }
-    }
-
-    private static ModelHolderStatic getStaticModel(String str) {
-        return new ModelHolderStatic("buildcrafttransport:models/" + str + ".json");
-    }
-
-    private static ModelHolderVariable getModel(String str, FunctionContext fnCtx) {
-        return new ModelHolderVariable("buildcrafttransport:models/" + str + ".json", fnCtx);
-    }
-
-    public static void fmlPreInit() {
-        MinecraftForge.EVENT_BUS.register(BCTransportModels.class);
-    }
-
-    public static void fmlInit() {
-        ClientRegistry.bindTileEntitySpecialRenderer(TilePipeHolder.class, new RenderPipeHolder());
-
-        PipeApiClient.registry.registerBaker(KeyPlugBlocker.class, BAKER_PLUG_BLOCKER);
-        PipeApiClient.registry.registerBaker(KeyPlugPowerAdaptor.class, BAKER_PLUG_POWER_ADAPTOR);
-
-        PipeApiClient.registry.registerRenderer(PipeFlowItems.class, PipeFlowRendererItems.INSTANCE);
-        PipeApiClient.registry.registerRenderer(PipeFlowFluids.class, PipeFlowRendererFluids.INSTANCE);
-        PipeApiClient.registry.registerRenderer(PipeFlowPower.class, PipeFlowRendererPower.INSTANCE);
-        PipeApiClient.registry.registerRenderer(PipeFlowRedstoneFlux.class, PipeFlowRendererRf.INSTANCE);
-
-        PipeApiClient.registry.registerRenderer(PipeBehaviourStripes.class, PipeBehaviourRendererStripes.INSTANCE);
-    }
-
-    public static void fmlPostInit() {
-        RenderUtil.registerBlockColour(BCTransportBlocks.pipeHolder, PipeBlockColours.INSTANCE);
-    }
-
-    @SubscribeEvent
-    public static void onModelBake(ModelBakeEvent event) {
-        putModel(event, "pipe_holder#normal", ModelPipe.INSTANCE);
-        putModel(event, "pipe_item#inventory", ModelPipeItem.INSTANCE);
-        putModel(event, "plug_blocker#inventory", new ModelPluggableItem(BLOCKER.getCutoutQuads()));
-        putModel(event, "plug_power_adaptor#inventory", new ModelPluggableItem(POWER_ADAPTER.getCutoutQuads()));
-    }
-
-    private static void putModel(ModelBakeEvent event, String str, IBakedModel model) {
-        event.getModelRegistry().putObject(new ModelResourceLocation("buildcrafttransport:" + str), model);
-    }
-
-    public static MutableQuad[] getStripesDynQuads(EnumFacing side) {
-        STRIPES_DIRECTION.value = side;
-        return STRIPES.getCutoutQuads();
+    public static final buildcraft.transport.client.model.TransportPlugModel PLUG_MODEL=new buildcraft.transport.client.model.TransportPlugModel();
+    public static void preInit() {} // STUB Phase 5
+    public static void init() {
+        for(var item:java.util.List.of(BCTransportItems.plugBlocker,BCTransportItems.plugPowerAdaptor))
+            net.fabricmc.fabric.api.client.rendering.v1.BuiltinItemRendererRegistry.INSTANCE.register(item,(stack,mode,matrices,consumers,light,overlay)->{
+                var consumer=consumers.getBuffer(net.minecraft.client.render.RenderLayer.getEntityCutout(net.minecraft.screen.PlayerScreenHandler.BLOCK_ATLAS_TEXTURE));
+                matrices.push();matrices.translate(5/16.0,0,0);
+                for(var quad:PLUG_MODEL.getQuads(item.powerAdaptor,net.minecraft.util.math.Direction.WEST))quad.render(consumer,matrices.peek(),light,overlay);
+                matrices.pop();
+            });
+        buildcraft.transport.client.PipeRegistryClient.INSTANCE.registerRenderer(buildcraft.transport.plug.PluggableBlocker.class,(plug,matrices,consumer,light,delta)->{
+            for(var quad:PLUG_MODEL.getQuads(false,plug.side))quad.render(consumer,matrices.peek(),light,net.minecraft.client.render.OverlayTexture.DEFAULT_UV);
+        });
+        buildcraft.transport.client.PipeRegistryClient.INSTANCE.registerRenderer(buildcraft.transport.plug.PluggablePowerAdaptor.class,(plug,matrices,consumer,light,delta)->{
+            for(var quad:PLUG_MODEL.getQuads(true,plug.side))quad.render(consumer,matrices.peek(),light,net.minecraft.client.render.OverlayTexture.DEFAULT_UV);
+        });
+        net.minecraft.client.item.ModelPredicateProviderRegistry.register(BCTransportItems.wire,
+            new net.minecraft.util.Identifier("buildcrafttransport:wire_colour"),
+            (stack, world, entity, seed) -> buildcraft.transport.item.ItemWire.getColour(stack).getId() / 16f);
+        net.fabricmc.fabric.api.event.client.player.ClientPickBlockGatherCallback.EVENT.register((player, result) -> {
+            if (result instanceof net.minecraft.util.hit.BlockHitResult hit && hit.getType() == net.minecraft.util.hit.HitResult.Type.BLOCK
+                && player.getWorld().getBlockEntity(hit.getBlockPos()) instanceof buildcraft.transport.tile.TilePipeHolder tile) {
+                var trace = BCTransportBlocks.pipeHolder.rayTrace(player.getWorld(), hit.getBlockPos(), player);
+                if (trace != null) {
+                    if(trace.subHit>6 && trace.subHit<=12){
+                        var plug=tile.getPluggable(buildcraft.transport.block.BlockPipeHolder.getPartSideHit(trace));
+                        if(plug instanceof buildcraft.transport.plug.PluggableBlocker || plug instanceof buildcraft.transport.plug.PluggablePowerAdaptor)return plug.getPickStack();
+                    }
+                    var part = buildcraft.transport.block.BlockPipeHolder.getWirePartHit(trace);
+                    var between = buildcraft.transport.block.BlockPipeHolder.getWireBetweenHit(trace);
+                    if (part == null && between != null) part = between.parts[0];
+                    if (part != null && tile.wireManager.getColorOfPart(part) != null)
+                        return BCTransportItems.wire.stack(tile.wireManager.getColorOfPart(part));
+                }
+            }
+            return net.minecraft.item.ItemStack.EMPTY;
+        });
+        net.fabricmc.fabric.api.client.model.loading.v1.ModelLoadingPlugin.register(plugin -> plugin.modifyModelAfterBake().register((model, context) -> {
+            if (model == null || !(context.id() instanceof net.minecraft.client.util.ModelIdentifier id)) return model;
+            var identifier = new net.minecraft.util.Identifier(id.getNamespace(), id.getPath());
+            if (id.getVariant().equals("inventory") && net.minecraft.registry.Registries.ITEM.get(identifier) instanceof buildcraft.transport.item.ItemPipeHolder item)
+                return new buildcraft.transport.client.model.ModelPipe(model, item.getDefinition(), context.textureGetter());
+            if (identifier.equals(net.minecraft.registry.Registries.BLOCK.getId(BCTransportBlocks.pipeHolder)))
+                return new buildcraft.transport.client.model.ModelPipe(model, null, context.textureGetter());
+            return model;
+        }));
     }
 }

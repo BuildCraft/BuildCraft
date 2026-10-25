@@ -1,130 +1,42 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.lib.client.render.laser;
 
 import java.util.ArrayList;
 import java.util.List;
-
-import net.minecraft.client.renderer.BufferBuilder;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.EnumFacing.Axis;
+import net.minecraft.client.render.BufferBuilder;
+import net.minecraft.client.render.VertexConsumerProvider;
+import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.util.math.Vec3d;
-
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
 import buildcraft.lib.client.render.laser.LaserData_BC8.LaserType;
-import buildcraft.lib.misc.VecUtil;
 import buildcraft.lib.misc.data.Box;
 
-@SideOnly(Side.CLIENT)
-public class LaserBoxRenderer {
-    private static final double RENDER_SCALE = 1 / 16.05;
-
+public final class LaserBoxRenderer {
+    public static List<LaserData_BC8> edges(Box box, LaserType type, boolean center) {
+        if (!box.isInitialized()) return List.of();
+        double offset = center ? .5 : 0;
+        Vec3d min = Vec3d.of(box.min()).add(offset, offset, offset);
+        double extra = center ? .5 : 1;
+        Vec3d max = Vec3d.of(box.max()).add(extra, extra, extra);
+        List<LaserData_BC8> result = new ArrayList<>(12);
+        for (int i = 0; i < 4; i++) {
+            double x = (i & 1) == 0 ? min.x : max.x;
+            double y = (i & 2) == 0 ? min.y : max.y;
+            result.add(new LaserData_BC8(type, new Vec3d(x, y, min.z), new Vec3d(x, y, max.z), 1/16.0));
+            double z = (i & 1) == 0 ? min.z : max.z;
+            result.add(new LaserData_BC8(type, new Vec3d(min.x, y, z), new Vec3d(max.x, y, z), 1/16.0));
+            result.add(new LaserData_BC8(type, new Vec3d(x, min.y, (i & 2) == 0 ? min.z : max.z),
+                new Vec3d(x, max.y, (i & 2) == 0 ? min.z : max.z), 1/16.0));
+        }
+        return List.copyOf(result);
+    }
+    public static void render(Box box, LaserType type, boolean center, MatrixStack matrices,
+            VertexConsumerProvider consumers, Vec3d origin, int overlay) {
+        for (var edge : edges(box, type, center)) LaserRenderer_BC8.render(edge, matrices, consumers, origin, overlay);
+    }
     public static void renderLaserBoxStatic(Box box, LaserType type, boolean center) {
-        if (box == null || box.min() == null || box.max() == null) {
-            return;
-        }
-
-        makeLaserBox(box, type, center);
-
-        for (LaserData_BC8 data : box.laserData) {
-            LaserRenderer_BC8.renderLaserStatic(data);
-        }
+        for (var edge : edges(box, type, center)) LaserRenderer_BC8.renderLaserStatic(edge);
     }
-
-    public static void renderLaserBoxDynamic(Box box, LaserType type, BufferBuilder bb, boolean center) {
-        if (box == null || box.min() == null || box.max() == null) {
-            return;
-        }
-
-        makeLaserBox(box, type, center);
-
-        for (LaserData_BC8 data : box.laserData) {
-            LaserRenderer_BC8.renderLaserDynamic(data, bb);
-        }
+    public static void renderLaserBoxDynamic(Box box, LaserType type, BufferBuilder buffer, boolean center) {
+        for (var edge : edges(box, type, center)) LaserRenderer_BC8.renderLaserDynamic(edge, buffer);
     }
-
-    private static void makeLaserBox(Box box, LaserType type, boolean center) {
-        if (box.min().equals(box.lastMin) && box.max().equals(box.lastMax) && box.lastType == type
-            && box.laserData != null) {
-            return;
-        }
-
-        boolean renderX = center ? box.size().getX() > 1 : true;
-        boolean renderY = center ? box.size().getY() > 1 : true;
-        boolean renderZ = center ? box.size().getZ() > 1 : true;
-
-        Vec3d min = new Vec3d(box.min()).add(center ? VecUtil.VEC_HALF : Vec3d.ZERO);
-        Vec3d max = new Vec3d(box.max()).add(center ? VecUtil.VEC_HALF : VecUtil.VEC_ONE);
-
-        List<LaserData_BC8> datas = new ArrayList<>();
-
-        Vec3d[][][] vecs = new Vec3d[2][2][2];
-        vecs[0][0][0] = new Vec3d(min.x, min.y, min.z);
-        vecs[1][0][0] = new Vec3d(max.x, min.y, min.z);
-        vecs[0][1][0] = new Vec3d(min.x, max.y, min.z);
-        vecs[1][1][0] = new Vec3d(max.x, max.y, min.z);
-        vecs[0][0][1] = new Vec3d(min.x, min.y, max.z);
-        vecs[1][0][1] = new Vec3d(max.x, min.y, max.z);
-        vecs[0][1][1] = new Vec3d(min.x, max.y, max.z);
-        vecs[1][1][1] = new Vec3d(max.x, max.y, max.z);
-
-        if (renderX) {
-            datas.add(makeLaser(type, vecs[0][0][0], vecs[1][0][0], Axis.X));
-            if (renderY) {
-                datas.add(makeLaser(type, vecs[0][1][0], vecs[1][1][0], Axis.X));
-                if (renderZ) {
-                    datas.add(makeLaser(type, vecs[0][1][1], vecs[1][1][1], Axis.X));
-                }
-            }
-            if (renderZ) {
-                datas.add(makeLaser(type, vecs[0][0][1], vecs[1][0][1], Axis.X));
-            }
-        }
-
-        if (renderY) {
-            datas.add(makeLaser(type, vecs[0][0][0], vecs[0][1][0], Axis.Y));
-            if (renderX) {
-                datas.add(makeLaser(type, vecs[1][0][0], vecs[1][1][0], Axis.Y));
-                if (renderZ) {
-                    datas.add(makeLaser(type, vecs[1][0][1], vecs[1][1][1], Axis.Y));
-                }
-            }
-            if (renderZ) {
-                datas.add(makeLaser(type, vecs[0][0][1], vecs[0][1][1], Axis.Y));
-            }
-        }
-
-        if (renderZ) {
-            datas.add(makeLaser(type, vecs[0][0][0], vecs[0][0][1], Axis.Z));
-            if (renderX) {
-                datas.add(makeLaser(type, vecs[1][0][0], vecs[1][0][1], Axis.Z));
-                if (renderY) {
-                    datas.add(makeLaser(type, vecs[1][1][0], vecs[1][1][1], Axis.Z));
-                }
-            }
-            if (renderY) {
-                datas.add(makeLaser(type, vecs[0][1][0], vecs[0][1][1], Axis.Z));
-            }
-        }
-
-        box.laserData = datas.toArray(new LaserData_BC8[0]);
-        box.lastMin = box.min();
-        box.lastMax = box.max();
-        box.lastType = type;
-    }
-
-    private static LaserData_BC8 makeLaser(LaserType type, Vec3d min, Vec3d max, Axis axis) {
-        EnumFacing faceForMin = VecUtil.getFacing(axis, true);
-        EnumFacing faceForMax = VecUtil.getFacing(axis, false);
-        Vec3d one = min.add(new Vec3d(faceForMin.getDirectionVec()).scale(1 / 16D));
-        Vec3d two = max.add(new Vec3d(faceForMax.getDirectionVec()).scale(1 / 16D));
-        return new LaserData_BC8(type, one, two, RENDER_SCALE);
-    }
-
 }

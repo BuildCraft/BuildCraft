@@ -2,9 +2,9 @@ package buildcraft.core.tile;
 
 import java.util.List;
 
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.ITickable;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.math.Direction;
+
 
 import buildcraft.api.mj.IMjConnector;
 import buildcraft.api.mj.IMjReceiver;
@@ -15,7 +15,7 @@ import buildcraft.api.tiles.IDebuggable;
 import buildcraft.lib.misc.LocaleUtil;
 import buildcraft.lib.tile.TileBC_Neptune;
 
-public class TilePowerConsumerTester extends TileBC_Neptune implements IMjReceiver, ITickable, IDebuggable {
+public class TilePowerConsumerTester extends TileBC_Neptune implements buildcraft.lib.tile.TickingBlockEntity, IMjReceiver, IDebuggable {
 
     private final MjCapabilityHelper mjCaps = new MjCapabilityHelper(this);
     private long lastReceived;
@@ -23,12 +23,13 @@ public class TilePowerConsumerTester extends TileBC_Neptune implements IMjReceiv
     private long lastTickReceived;
     private long totalReceived;
 
-    public TilePowerConsumerTester() {
+    public TilePowerConsumerTester(net.minecraft.block.entity.BlockEntityType<?> type, net.minecraft.util.math.BlockPos pos, net.minecraft.block.BlockState state) {
+        super(type, pos, state);
         caps.addProvider(mjCaps);
     }
 
     @Override
-    public void readFromNBT(NBTTagCompound nbt) {
+    public void readFromNBT(NbtCompound nbt) {
         super.readFromNBT(nbt);
         lastReceived = nbt.getLong("last");
         nextTickReceived = nbt.getLong("nt");
@@ -37,19 +38,19 @@ public class TilePowerConsumerTester extends TileBC_Neptune implements IMjReceiv
     }
 
     @Override
-    public NBTTagCompound writeToNBT(NBTTagCompound nbt) {
+    public NbtCompound writeToNBT(NbtCompound nbt) {
         nbt = super.writeToNBT(nbt);
-        nbt.setLong("last", lastReceived);
-        nbt.setLong("nt", nextTickReceived);
-        nbt.setLong("lt", lastTickReceived);
-        nbt.setLong("total", totalReceived);
+        nbt.putLong("last", lastReceived);
+        nbt.putLong("nt", nextTickReceived);
+        nbt.putLong("lt", lastTickReceived);
+        nbt.putLong("total", totalReceived);
         return nbt;
     }
 
     // ITickable
 
     @Override
-    public void update() {
+    public void tick() {
         lastTickReceived = nextTickReceived;
         nextTickReceived = 0;
     }
@@ -79,7 +80,7 @@ public class TilePowerConsumerTester extends TileBC_Neptune implements IMjReceiv
     // IDebuggable
 
     @Override
-    public void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
+    public void getDebugInfo(List<String> left, List<String> right, Direction side) {
         left.add("");
         left.add("Last received = " + LocaleUtil.localizeMj(lastReceived));
         left.add("Tick received = " + LocaleUtil.localizeMj(lastTickReceived));

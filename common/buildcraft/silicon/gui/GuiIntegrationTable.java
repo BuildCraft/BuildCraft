@@ -1,52 +1,43 @@
-/* Copyright (c) 2016 SpaceToad and the BuildCraft team
- * 
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.silicon.gui;
 
-import net.minecraft.client.resources.I18n;
-import net.minecraft.util.ResourceLocation;
-
+import net.fabricmc.api.*;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
+import buildcraft.api.mj.MjAPI;
 import buildcraft.lib.gui.GuiBC8;
-import buildcraft.lib.gui.GuiIcon;
-import buildcraft.lib.gui.pos.GuiRectangle;
-
 import buildcraft.silicon.container.ContainerIntegrationTable;
 
-public class GuiIntegrationTable extends GuiBC8<ContainerIntegrationTable> {
-    private static final ResourceLocation TEXTURE_BASE = new ResourceLocation("buildcraftsilicon:textures/gui/integration_table.png");
-    private static final int SIZE_X = 176, SIZE_Y = 191;
-    private static final GuiIcon ICON_GUI = new GuiIcon(TEXTURE_BASE, 0, 0, SIZE_X, SIZE_Y);
-    private static final GuiIcon ICON_PROGRESS = new GuiIcon(TEXTURE_BASE, SIZE_X, 0, 4, 70);
-    private static final GuiRectangle RECT_PROGRESS = new GuiRectangle(164, 22, 4, 70);
-
-    public GuiIntegrationTable(ContainerIntegrationTable container) {
-        super(container);
-        xSize = SIZE_X;
-        ySize = SIZE_Y;
+/** Native integration table screen. Remake by FelixMantra. */
+@Environment(EnvType.CLIENT)
+public final class GuiIntegrationTable extends GuiBC8<ContainerIntegrationTable> {
+    private static final Identifier TEXTURE=new Identifier("buildcraftsilicon:textures/gui/integration_table.png");
+    public GuiIntegrationTable(ContainerIntegrationTable container,PlayerInventory inventory,Text title) {
+        super(container,inventory,title);xSize=176;ySize=191;
     }
-
-    @Override
-    protected void drawBackgroundLayer(float partialTicks) {
-        ICON_GUI.drawAt(mainGui.rootElement);
-
-        long target = container.tile.getTarget();
-        if(target != 0) {
-            double v = (double) container.tile.power / target;
-            ICON_PROGRESS.drawCutInside(
-                    new GuiRectangle(
-                            RECT_PROGRESS.x,
-                            (int) (RECT_PROGRESS.y + RECT_PROGRESS.height * Math.max(1 - v, 0)),
-                            RECT_PROGRESS.width,
-                            (int) Math.ceil(RECT_PROGRESS.height * Math.min(v, 1))
-                    ).offset(mainGui.rootElement)
-            );
+    @Override protected boolean shouldAddHelpLedger(){return false;}
+    @Override public void drawElementBackgrounds(DrawContext context,float delta) {
+        context.drawTexture(TEXTURE,x,y,0,0,176,191);
+        long cost=container.tile.costClient;
+        int filled=cost==0?0:(int)Math.min(70,container.tile.power*70/cost);
+        context.fill(x+164,y+92-filled,x+168,y+92,0xFFFF4040);
+        super.drawElementBackgrounds(context,delta);
+    }
+    @Override public void drawElementForegrounds(DrawContext context,float delta) {
+        context.drawText(textRenderer,title,x+(176-textRenderer.getWidth(title))/2,y+6,0x404040,false);
+        String credit="Remake by FelixMantra";
+        context.drawText(textRenderer,credit,x+(176-textRenderer.getWidth(credit))/2,y+97,0x404040,false);
+        super.drawElementForegrounds(context,delta);
+    }
+    @Override public void render(DrawContext context,int mouseX,int mouseY,float delta) {
+        super.render(context,mouseX,mouseY,delta);
+        if(mouseX>=x+160 && mouseX<x+171 && mouseY>=y+20 && mouseY<y+94) {
+            String state=switch(container.tile.statusClient){case 1->"working";case 2->"ready";case 3->"blocked";default->"no_recipe";};
+            context.drawTooltip(textRenderer,java.util.List.of(
+                Text.literal((container.tile.power/MjAPI.MJ)+"/"+(container.tile.costClient/MjAPI.MJ)+" MJ"),
+                Text.translatable("gui.buildcraftsilicon.integration."+state)),mouseX,mouseY);
         }
-    }
-
-    @Override
-    protected void drawForegroundLayer() {
-        String title = I18n.format("tile.integrationTableBlock.name");
-        fontRenderer.drawString(title, guiLeft + (xSize - fontRenderer.getStringWidth(title)) / 2, guiTop + 10, 0x404040);
     }
 }

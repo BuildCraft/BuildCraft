@@ -10,8 +10,8 @@ import javax.annotation.Nonnull;
 
 import com.google.common.collect.Lists;
 
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.util.ResourceLocation;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.Identifier;
 
 import buildcraft.api.core.InvalidInputDataException;
 import buildcraft.api.schematics.ISchematicEntity;
@@ -22,6 +22,7 @@ import buildcraft.api.schematics.SchematicEntityFactoryRegistry;
 public class SchematicEntityManager {
     @SuppressWarnings("WeakerAccess")
     public static ISchematicEntity getSchematicEntity(SchematicEntityContext context) {
+        if(context.entity.hasVehicle())return null;
         for (SchematicEntityFactory<?> schematicEntityFactory : Lists.reverse(SchematicEntityFactoryRegistry.getFactories())) {
             if (schematicEntityFactory.predicate.test(context)) {
                 ISchematicEntity schematicEntity = schematicEntityFactory.supplier.get();
@@ -30,6 +31,11 @@ public class SchematicEntityManager {
             }
         }
         return null;
+    }
+
+    public static int count(ISchematicEntity entity){return entity instanceof SchematicEntityGroup group?group.size():1;}
+    public static java.util.List<net.minecraft.util.math.Vec3d> positions(ISchematicEntity entity){
+        return entity instanceof SchematicEntityGroup group?group.positions():java.util.List.of(entity.getPos());
     }
 
     @SuppressWarnings("WeakerAccess")
@@ -41,28 +47,29 @@ public class SchematicEntityManager {
     }
 
     @Nonnull
-    public static <S extends ISchematicEntity> NBTTagCompound writeToNBT(S schematicEntity) {
-        NBTTagCompound schematicEntityTag = new NBTTagCompound();
-        schematicEntityTag.setString(
+    public static <S extends ISchematicEntity> NbtCompound writeToNBT(S schematicEntity) {
+        NbtCompound schematicEntityTag = new NbtCompound();
+        schematicEntityTag.putString(
             "name",
             SchematicEntityFactoryRegistry
                 .getFactoryByInstance(schematicEntity)
                 .name
                 .toString()
         );
-        schematicEntityTag.setTag("data", schematicEntity.serializeNBT());
+        schematicEntityTag.put("data", schematicEntity.serializeNBT());
         return schematicEntityTag;
     }
 
     @Nonnull
-    public static ISchematicEntity readFromNBT(NBTTagCompound schematicEntityTag) throws InvalidInputDataException {
-        ResourceLocation name = new ResourceLocation(schematicEntityTag.getString("name"));
+    public static ISchematicEntity readFromNBT(NbtCompound schematicEntityTag) throws InvalidInputDataException {
+        Identifier name = Identifier.tryParse(schematicEntityTag.getString("name"));
+        if(name==null)throw new InvalidInputDataException("Invalid schematic entity name");
         SchematicEntityFactory<?> factory = SchematicEntityFactoryRegistry.getFactoryByName(name);
         if (factory == null) {
             throw new InvalidInputDataException("Unknown schematic type " + name);
         }
         ISchematicEntity schematicEntity = factory.supplier.get();
-        NBTTagCompound data = schematicEntityTag.getCompoundTag("data");
+        NbtCompound data = schematicEntityTag.getCompound("data");
         try {
             schematicEntity.deserializeNBT(data);
             return schematicEntity;

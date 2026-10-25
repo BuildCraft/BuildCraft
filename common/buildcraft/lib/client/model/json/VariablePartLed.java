@@ -1,41 +1,24 @@
 /*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ * Copyright (c) 2017 SpaceToad and the BuildCraft team.
+ * This Source Code Form is subject to the Mozilla Public License, v. 2.0.
  */
-
 package buildcraft.lib.client.model.json;
 
 import com.google.gson.JsonObject;
-
-import net.minecraft.util.EnumFacing;
-
-import net.minecraftforge.client.model.ModelLoader;
-
-import buildcraft.lib.client.model.json.JsonVariableModel.ITextureGetter;
+import net.minecraft.util.math.Direction;
 import buildcraft.lib.expression.FunctionContext;
+import buildcraft.lib.client.model.json.JsonVariableModel.ITextureGetter;
 
+/** LED faces use a white atlas texel, with colour and emission supplied by the model. */
 public class VariablePartLed extends VariablePartCuboidBase {
-    private static final VariableFaceData FACE_DATA = new VariableFaceData();
-
-    static {
-        FACE_DATA.sprite = ModelLoader.White.INSTANCE;
-        FACE_DATA.uvs.minU = 1 / 16.0f;
-        FACE_DATA.uvs.minV = 2 / 16.0f;
-        FACE_DATA.uvs.maxU = 1 / 16.0f;
-        FACE_DATA.uvs.maxV = 2 / 16.0f;
-    }
-
-    public VariablePartLed(JsonObject obj, FunctionContext fnCtx) {
-        super(obj, fnCtx);
-    }
+    public VariablePartLed(JsonObject obj, FunctionContext context) { super(obj, context); }
 
     @Override
-    protected VariableFaceData getFaceData(EnumFacing side, ITextureGetter spriteLookup) {
-        FACE_DATA.uvs.minU = 1 / 16.0f;
-        FACE_DATA.uvs.minV = 2 / 16.0f;
-        FACE_DATA.uvs.maxU = 1 / 16.0f;
-        FACE_DATA.uvs.maxV = 2 / 16.0f;
-        return FACE_DATA;
+    protected VariableFaceData getFaceData(Direction side, ITextureGetter textures) {
+        VariableFaceData face = new VariableFaceData();
+        face.sprite = textures.get("buildcraftlib:blocks/white").sprite;
+        face.uvs.minU = face.uvs.maxU = 0.5F;
+        face.uvs.minV = face.uvs.maxV = 0.5F;
+        return face;
     }
 }

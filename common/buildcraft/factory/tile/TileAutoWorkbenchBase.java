@@ -1,265 +1,136 @@
 /*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ * Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0
+ * Native automatic crafting. Remake by FelixMantra.
  */
-
 package buildcraft.factory.tile;
 
-import java.io.IOException;
-import java.util.Arrays;
-
-import javax.annotation.Nonnull;
-
-import net.minecraft.inventory.InventoryCrafting;
+import java.util.*;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.entity.*;
 import net.minecraft.item.ItemStack;
-import net.minecraft.util.ITickable;
-import net.minecraft.util.NonNullList;
-import net.minecraft.util.ResourceLocation;
-
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.items.IItemHandlerModifiable;
-
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.math.*;
 import buildcraft.api.core.EnumPipePart;
-import buildcraft.api.mj.IMjConnector;
-import buildcraft.api.mj.IMjRedstoneReceiver;
-import buildcraft.api.mj.MjAPI;
-import buildcraft.api.mj.MjCapabilityHelper;
-import buildcraft.api.tiles.IHasWork;
-import buildcraft.api.tiles.TilesAPI;
-
+import buildcraft.api.mj.*;
+import buildcraft.api.tiles.*;
 import buildcraft.lib.misc.AdvancementUtil;
-import buildcraft.lib.misc.MathUtil;
-import buildcraft.lib.misc.StackUtil;
-import buildcraft.lib.net.PacketBufferBC;
+import buildcraft.lib.misc.data.IdAllocator;
 import buildcraft.lib.tile.TileBC_Neptune;
-import buildcraft.lib.tile.craft.IAutoCraft;
-import buildcraft.lib.tile.craft.WorkbenchCrafting;
-import buildcraft.lib.tile.item.ItemHandlerFiltered;
+import buildcraft.lib.tile.craft.*;
+import buildcraft.lib.tile.item.*;
 import buildcraft.lib.tile.item.ItemHandlerManager.EnumAccess;
-import buildcraft.lib.tile.item.ItemHandlerSimple;
 
+/** Passive ten-second crafting accelerated by up to 40 MJ of external power. */
 public abstract class TileAutoWorkbenchBase extends TileBC_Neptune
-    implements ITickable, IHasWork, IMjRedstoneReceiver, IAutoCraft {
-
-    /** A redstone engine generates <code> 1 * {@link MjAPI#MJ}</code> per tick. This makes it a lot slower without one
-     * powering it. */
-    private static final long POWER_GEN_PASSIVE = MjAPI.MJ / 5;
-
-    /** It takes 10 seconds to craft an item. */
-    private static final long POWER_REQUIRED = POWER_GEN_PASSIVE * 20 * 10;
-
-    private static final long POWER_LOST = POWER_GEN_PASSIVE * 10;
-
-    private static final ResourceLocation ADVANCEMENT_AUTOCRAFT = new ResourceLocation("buildcraftfactory:lazy_crafting");
-
-    // TODO: Store output in the next slot!
-    // (Can be used to differentiate between different recipes)
-    public final ItemHandlerSimple invBlueprint;
-    public final ItemHandlerSimple invMaterialFilter;
+        implements buildcraft.lib.tile.TickingBlockEntity,IHasWork,IMjRedstoneReceiver,IAutoCraft,IDebuggable {
+    public static final IdAllocator IDS=TileBC_Neptune.IDS.makeChild("autoWorkbench");
+    public static final long POWER_REQUIRED=40*MjAPI.MJ;
+    private static final long POWER_GEN_PASSIVE=MjAPI.MJ/5,POWER_LOST=2*MjAPI.MJ;
+    public final ItemHandlerSimple invBlueprint,invMaterialFilter,invResult;
     public final ItemHandlerFiltered invMaterials;
-    public final ItemHandlerSimple invResult;
     private final WorkbenchCrafting crafting;
-
-    /** The amount of power that is stored until crafting can begin. When this reaches the minimum power required it
-     * will craft the current recipe. */
     private long powerStored;
-    private long powerStoredLast;
+    private long recipeRevision=-1;
+    private boolean restoringPayment;
 
-    public ItemStack resultClient = ItemStack.EMPTY;
-
-    public TileAutoWorkbenchBase(int width, int height) {
-        int slots = width * height;
-        invBlueprint = itemManager.addInvHandler("blueprint", slots, EnumAccess.PHANTOM);
-        invMaterialFilter = itemManager.addInvHandler("material_filter", slots, EnumAccess.PHANTOM);
-        invMaterials = new ItemHandlerFiltered(invMaterialFilter, true);
+    public TileAutoWorkbenchBase(BlockEntityType<?> type,BlockPos pos,BlockState state,int width,int height) {
+        super(type,pos,state);
+        int slots=width*height;
+        invBlueprint=itemManager.addInvHandler("blueprint",slots,EnumAccess.PHANTOM);
+        invBlueprint.setLimitedInsertor(1);
+        invMaterialFilter=itemManager.addInvHandler("material_filter",slots,EnumAccess.PHANTOM);
+        invMaterialFilter.setLimitedInsertor(1);
+        invMaterials=new ItemHandlerFiltered(invMaterialFilter,true);
         invMaterials.setCallback(itemManager.callback);
-        itemManager.addInvHandler("materials", invMaterials, EnumAccess.INSERT, EnumPipePart.VALUES);
-        invResult = itemManager.addInvHandler("result", 1, EnumAccess.EXTRACT, EnumPipePart.VALUES);
-        crafting = new WorkbenchCrafting(width, height, this, invBlueprint, invMaterials, invResult);
-        caps.addCapabilityInstance(TilesAPI.CAP_HAS_WORK, this, EnumPipePart.VALUES);
+        itemManager.addInvHandler("materials",invMaterials,EnumAccess.INSERT,EnumPipePart.VALUES);
+        invResult=itemManager.addInvHandler("result",1,EnumAccess.EXTRACT,EnumPipePart.VALUES);
+        crafting=new WorkbenchCrafting(width,height,this,invBlueprint,invMaterials,invResult);
         caps.addProvider(new MjCapabilityHelper(this));
     }
 
-    @Override
-    protected void onSlotChange(IItemHandlerModifiable handler, int slot, @Nonnull ItemStack before,
-        @Nonnull ItemStack after) {
-        super.onSlotChange(handler, slot, before, after);
-        if (!ItemStack.areItemStacksEqual(before, after)) {
-            crafting.onInventoryChange(handler);
+    @Override protected void onSlotChange(Object handler,int slot,ItemStack before,ItemStack after) {
+        super.onSlotChange(handler,slot,before,after);
+        if(crafting!=null && handler==invBlueprint && !ItemStack.areEqual(before,after)) {
+            powerStored=0;restoringPayment=false;crafting.markBlueprintDirty();
+            if(world!=null && !world.isClient)refreshRecipe();
         }
     }
-
-    @Override
-    public void update() {
-        if (getWorld().isRemote) {
-            return;
+    private void refreshRecipe() {
+        crafting.tick();
+        if(world!=null && recipeRevision!=crafting.getRevision()) {
+            recipeRevision=crafting.getRevision();
+            if(!restoringPayment)powerStored=0;
+            restoringPayment=false;createFilters();
         }
-        boolean didChange = crafting.tick();
-        if (crafting.canCraft()) {
-            if (powerStored >= POWER_REQUIRED) {
-                if (crafting.craft()) {
-                    // This is used for #hasWork(), to ensure that it doesn't return
-                    // false for the one tick in between crafts.
-                    powerStored = crafting.canCraft() ? 1 : 0;
-                    AdvancementUtil.unlockAdvancement(getOwner().getId(), ADVANCEMENT_AUTOCRAFT);
-                }
-            } else {
-                powerStored += POWER_GEN_PASSIVE;
+    }
+    public static <T extends TileAutoWorkbenchBase> BlockEntityTicker<T> ticker() {
+        return (world,pos,state,tile)->tile.tick();
+    }
+    @Override public void tick() {
+        if(!isStorageAvailable() || world.isClient)return;
+        long before=powerStored;
+        refreshRecipe();
+        if(crafting.canCraft()) {
+            powerStored=Math.min(POWER_REQUIRED,powerStored+POWER_GEN_PASSIVE);
+            if(powerStored>=POWER_REQUIRED && crafting.craft()) {
+                powerStored=0;
+                if(getOwner()!=null)AdvancementUtil.unlockAdvancement((ServerWorld)world,getOwner().getId(),
+                    new Identifier("buildcraftfactory:lazy_crafting"));
             }
-        } else if (powerStored >= POWER_LOST) {
-            powerStored -= POWER_LOST;
-        } else {
-            powerStored = 0;
-        }
-        if (didChange) {
-            createFilters();
-            sendNetworkGuiUpdate(NET_GUI_DATA);
-        }
+        } else powerStored=Math.max(0,powerStored-POWER_LOST);
+        if(before!=powerStored)markChunkDirty();
     }
+    public long getStoredPower(){return powerStored;}
+    public int getProgressScaled(){return (int)(powerStored*10000/POWER_REQUIRED);}
+    public ItemStack getRecipePreview(){if(world!=null && !world.isClient)refreshRecipe();return crafting.getResult();}
+    @Override public ItemStack getCurrentRecipeOutput(){return getRecipePreview();}
+    @Override public ItemHandlerSimple getInvBlueprint(){return invBlueprint;}
+    @Override public boolean hasWork(){return isStorageAvailable() && !world.isClient && crafting.canCraft();}
+    @Override public IdAllocator getIdAllocator(){return IDS;}
 
-    @Override
-    public void writePayload(int id, PacketBufferBC buffer, Side side) {
-        super.writePayload(id, buffer, side);
-        if (side == Side.SERVER) {
-            if (id == NET_GUI_TICK) {
-                buffer.writeLong(powerStored);
-            } else if (id == NET_GUI_DATA) {
-                buffer.writeItemStack(crafting.getAssumedResult());
-            }
-        }
-    }
-
-    @Override
-    public void readPayload(int id, PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
-        super.readPayload(id, buffer, side, ctx);
-        if (side == Side.CLIENT) {
-            if (id == NET_GUI_TICK) {
-                powerStoredLast = powerStored;
-                powerStored = buffer.readLong();
-                if (powerStored < 10) {
-                    // properly handle crafting finishes
-                    powerStoredLast = powerStored;
-                }
-            } else if (id == NET_GUI_DATA) {
-                resultClient = buffer.readItemStack();
-            }
-        }
-    }
-
-    @Override
-    public boolean hasWork() {
-        return powerStored > 0;
-    }
-
-    public double getProgress(float partialTicks) {
-        return MathUtil.interp(partialTicks, powerStoredLast, powerStored) / POWER_REQUIRED;
-    }
-
-    public InventoryCrafting getWorkbenchCrafting() {
-        return crafting;
-    }
-
+    /** Allocate buffer slots in proportion to exact recipe demand and each ingredient's stack limit. */
     private void createFilters() {
-        if (crafting.getAssumedResult().isEmpty()) {
-            for (int s = 0; s < invMaterialFilter.getSlots(); s++) {
-                invMaterialFilter.setStackInSlot(s, ItemStack.EMPTY);
-            }
-            return;
+        int size=invBlueprint.getSlots();
+        List<ItemStack> unique=new ArrayList<>();int[] required=new int[size],allocation=new int[size];
+        if(!crafting.getResult().isEmpty())for(int slot=0;slot<size;slot++) {
+            var stack=invBlueprint.getStackInSlot(slot);if(stack.isEmpty())continue;
+            int index=0;while(index<unique.size() && !ItemStack.canCombine(stack,unique.get(index)))index++;
+            if(index==unique.size()){unique.add(stack.copyWithCount(1));allocation[index]=1;}
+            required[index]++;
         }
-        NonNullList<ItemStack> uniqueStacks = NonNullList.create();
-        int slotCount = invBlueprint.getSlots();
-        int[] requirements = new int[slotCount];
-        for (int s = 0; s < slotCount; s++) {
-            ItemStack bptStack = invBlueprint.getStackInSlot(s);
-            if (!bptStack.isEmpty()) {
-                boolean foundMatch = false;
-                for (int i = 0; i < uniqueStacks.size(); i++) {
-                    if (StackUtil.canMerge(bptStack, uniqueStacks.get(i))) {
-                        foundMatch = true;
-                        requirements[i]++;
-                        break;
-                    }
-                }
-                if (!foundMatch) {
-                    requirements[uniqueStacks.size()] = 1;
-                    uniqueStacks.add(bptStack);
-                }
-            }
+        if(!unique.isEmpty())for(int left=size-unique.size();left>0;left--) {
+            int smallest=0;
+            for(int i=1;i<unique.size();i++)
+                if(unique.get(i).getMaxCount()*allocation[i]/required[i]<unique.get(smallest).getMaxCount()*allocation[smallest]/required[smallest])smallest=i;
+            allocation[smallest]++;
         }
-        int uniqueSlotCount = uniqueStacks.size();
-        if (uniqueSlotCount == 0) {
-            for (int s = 0; s < invMaterialFilter.getSlots(); s++) {
-                invMaterialFilter.setStackInSlot(s, ItemStack.EMPTY);
-            }
-            return;
-        }
-        int[] slotAllocationCount = new int[uniqueSlotCount];
-        Arrays.fill(slotAllocationCount, 1);
-        int slotsLeft = slotCount - uniqueSlotCount;
-        for (int i = 0; i < slotsLeft; i++) {
-            int smallestDifference = Integer.MAX_VALUE;
-            int smallestDifferenceIndex = 0;
-
-            for (int s = 0; s < uniqueSlotCount; s++) {
-                ItemStack stack = uniqueStacks.get(s);
-                int uniqueCountTotal = stack.getMaxStackSize() * slotAllocationCount[s];
-
-                int difference = uniqueCountTotal / requirements[s];
-                if (difference < smallestDifference) {
-                    smallestDifference = difference;
-                    smallestDifferenceIndex = s;
-                }
-            }
-            slotAllocationCount[smallestDifferenceIndex]++;
-        }
-
-        int realIndex = 0;
-        for (int s = 0; s < uniqueSlotCount; s++) {
-            ItemStack stack = uniqueStacks.get(s).copy();
-            stack.setCount(1);
-            for (int i = 0; i < slotAllocationCount[s]; i++) {
-                invMaterialFilter.setStackInSlot(realIndex, stack);
-                realIndex++;
-            }
-        }
-        if (realIndex != slotCount) {
-            throw new IllegalStateException("Somehow the balanced formula wasn't perfectly balanced!");
-        }
+        int slot=0;
+        for(int i=0;i<unique.size();i++)for(int count=0;count<allocation[i];count++)
+            invMaterialFilter.setStackInSlot(slot++,unique.get(i).copy());
+        while(slot<size)invMaterialFilter.setStackInSlot(slot++,ItemStack.EMPTY);
     }
 
-    // IMjRedstoneReceiver
-
-    @Override
-    public boolean canConnect(@Nonnull IMjConnector other) {
-        return true;
+    @Override public boolean canConnect(IMjConnector other){return true;}
+    @Override public boolean canReceive(){return isStorageAvailable() && !world.isClient;}
+    @Override public long getPowerRequested(){return canReceive()?Math.max(0,POWER_REQUIRED-powerStored):0;}
+    @Override public long receivePower(long amount,boolean simulate) {
+        if(amount<0 || !canReceive())return amount;
+        long accepted=Math.min(amount,getPowerRequested());
+        if(!simulate && accepted>0){powerStored+=accepted;markChunkDirty();}
+        return amount-accepted;
     }
-
-    @Override
-    public long getPowerRequested() {
-        return POWER_REQUIRED - powerStored;
+    @Override public void writeNbt(NbtCompound nbt){super.writeNbt(nbt);nbt.putLong("powerStored",powerStored);}
+    @Override public void readFromNBT(NbtCompound nbt) {
+        super.readFromNBT(nbt);
+        crafting.markBlueprintDirty();
+        powerStored=Math.max(0,Math.min(POWER_REQUIRED,nbt.getLong("powerStored")));
+        // Chunk loading reads NBT before attaching the world. The first recipe refresh must retain paid work.
+        restoringPayment=true;recipeRevision=-1;
     }
-
-    @Override
-    public long receivePower(long microJoules, boolean simulate) {
-        long req = getPowerRequested();
-        long taken = Math.min(req, microJoules);
-        if (!simulate) {
-            powerStored += taken;
-        }
-        return microJoules - taken;
-    }
-
-    // IAutoCraft
-
-    @Override
-    public ItemStack getCurrentRecipeOutput() {
-        return crafting.getAssumedResult();
-    }
-
-    @Override
-    public ItemHandlerSimple getInvBlueprint() {
-        return invBlueprint;
+    @Override public void getDebugInfo(List<String> left,List<String> right,Direction side) {
+        left.add("crafting progress = "+powerStored+" / "+POWER_REQUIRED+" micro-MJ");
+        left.add("recipe = "+getRecipePreview());
     }
 }

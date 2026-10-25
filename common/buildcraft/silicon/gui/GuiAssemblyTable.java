@@ -1,106 +1,83 @@
-/* Copyright (c) 2016 SpaceToad and the BuildCraft team
- * 
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+/* Copyright (c) 2016 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.silicon.gui;
 
-import java.io.IOException;
-import java.util.ArrayList;
-
-import net.minecraft.client.resources.I18n;
-import net.minecraft.util.ResourceLocation;
-
-import buildcraft.lib.gui.GuiBC8;
-import buildcraft.lib.gui.GuiIcon;
-import buildcraft.lib.gui.pos.GuiRectangle;
-import buildcraft.lib.gui.pos.IGuiArea;
-import buildcraft.lib.gui.pos.IGuiPosition;
-import buildcraft.lib.gui.pos.PositionAbsolute;
-
+import java.util.*;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
+import buildcraft.api.mj.MjAPI;
+import buildcraft.lib.gui.*;
 import buildcraft.silicon.EnumAssemblyRecipeState;
 import buildcraft.silicon.container.ContainerAssemblyTable;
-import buildcraft.silicon.tile.TileAssemblyTable;
 
-public class GuiAssemblyTable extends GuiBC8<ContainerAssemblyTable> {
-    private static final ResourceLocation TEXTURE_BASE = new ResourceLocation("buildcraftsilicon:textures/gui/assembly_table.png");
-    private static final int SIZE_X = 176, SIZE_Y = 220;
-    private static final GuiIcon ICON_GUI = new GuiIcon(TEXTURE_BASE, 0, 0, SIZE_X, SIZE_Y);
-    private static final GuiIcon ICON_SAVED = new GuiIcon(TEXTURE_BASE, SIZE_X, 0, 16, 16);
-    private static final GuiIcon ICON_SAVED_ENOUGH = new GuiIcon(TEXTURE_BASE, SIZE_X, 16, 16, 16);
-    private static final GuiIcon ICON_SAVED_ENOUGH_ACTIVE = new GuiIcon(TEXTURE_BASE, SIZE_X, 32, 16, 16);
-    private static final GuiIcon ICON_PROGRESS = new GuiIcon(TEXTURE_BASE, SIZE_X, 48, 4, 70);
-    private static final GuiRectangle RECT_PROGRESS = new GuiRectangle(86, 36, 4, 70);
-
-    public GuiAssemblyTable(ContainerAssemblyTable container) {
-        super(container);
-        xSize = SIZE_X;
-        ySize = SIZE_Y;
-        mainGui.shownElements.add(new LedgerTablePower(mainGui, container.tile, true));
+/** Native input slots and paged, server-approved recipe toggles. Remake by FelixMantra. */
+public final class GuiAssemblyTable extends GuiBC8<ContainerAssemblyTable> {
+    private static final Identifier TEXTURE=new Identifier("buildcraftsilicon","textures/gui/assembly_table.png");
+    private static final GuiIcon BACKGROUND=new GuiIcon(TEXTURE,0,0,176,207);
+    private int page;
+    public GuiAssemblyTable(ContainerAssemblyTable container,PlayerInventory inventory,Text title) {
+        super(container,inventory,title);xSize=176;ySize=207;
     }
-
-    private IGuiPosition getPos(int index) {
-        int posX = index % 3;
-        int posY = index / 3;
-        return new PositionAbsolute(116 + posX * 18, 36 + posY * 18);
+    private List<Map.Entry<Identifier,EnumAssemblyRecipeState>> choices() {
+        var choices=new ArrayList<>(container.tile.recipesStates.entrySet());page=Math.min(page,Math.max(0,(choices.size()-1)/12));return choices;
     }
-
-    private IGuiArea getArea(int index) {
-        return index < 3 * 4
-                ? new GuiRectangle(16, 16).offset(mainGui.rootElement).offset(getPos(index))
-                : GuiRectangle.ZERO;
-    }
-
-    @Override
-    protected void drawBackgroundLayer(float partialTicks) {
-        ICON_GUI.drawAt(mainGui.rootElement);
-
-        long target = container.tile.getTarget();
-        if (target != 0) {
-            double v = (double) container.tile.power / target;
-            ICON_PROGRESS.drawCutInside(
-                    new GuiRectangle(
-                            RECT_PROGRESS.x,
-                            (int) (RECT_PROGRESS.y + RECT_PROGRESS.height * Math.max(1 - v, 0)),
-                            RECT_PROGRESS.width,
-                            (int) Math.ceil(RECT_PROGRESS.height * Math.min(v, 1))
-                    ).offset(mainGui.rootElement)
-            );
+    @Override public void drawElementBackgrounds(DrawContext context,float delta) {
+        BACKGROUND.drawAt(rootElement);
+        int height=70*container.getProgress()/10000;
+        context.fill(x+86,y+106-height,x+90,y+106,0xFFFF4040);
+        var choices=choices();
+        for(int i=0;i<12 && page*12+i<choices.size();i++) {
+            var choice=choices.get(page*12+i);int px=x+116+i%3*18,py=y+36+i/3*18;
+            int colour=switch(choice.getValue()) {
+                case POSSIBLE -> 0;
+                case SAVED -> 0xFFAA4040;
+                case SAVED_ENOUGH -> 0xFFDAAD32;
+                case SAVED_ENOUGH_ACTIVE -> 0xFF46DD65;
+            };
+            if(colour!=0) {context.fill(px-1,py-1,px+17,py+17,colour);context.fill(px+1,py+1,px+15,py+15,0xFF707070);}
+            var output=container.tile.preview(choice.getKey());context.drawItem(output,px,py);context.drawItemInSlot(textRenderer,output,px,py);
         }
-        for (int i = 0; i < container.tile.recipesStates.size(); i++) {
-            EnumAssemblyRecipeState state = new ArrayList<>(container.tile.recipesStates.values()).get(i);
-            if (state == EnumAssemblyRecipeState.SAVED) {
-                ICON_SAVED.drawAt(getArea(i));
+        super.drawElementBackgrounds(context,delta);
+    }
+    @Override public void drawElementForegrounds(DrawContext context,float delta) {
+        context.drawText(textRenderer,title,x+8,y+6,0x404040,false);
+        context.drawText(textRenderer,(container.tile.power/MjAPI.MJ)+" / "+(container.tile.getTarget()/MjAPI.MJ)+" MJ",x+8,y+21,0x404040,false);
+        int pages=Math.max(1,(choices().size()+11)/12);
+        context.drawText(textRenderer,"< "+(page+1)+"/"+pages+" >",x+118,y+110,0x404040,false);
+        context.fill(x,y+210,x+176,y+224,0xC0202020);
+        String credit="Remake by FelixMantra";
+        context.drawText(textRenderer,credit,x+(176-textRenderer.getWidth(credit))/2,y+213,0xFFF0CE,false);
+        super.drawElementForegrounds(context,delta);
+    }
+    @Override public boolean mouseClicked(double mx,double my,int button) {
+        if(button==0 && mx>=x+116 && mx<x+170 && my>=y+36 && my<y+108) {
+            int slot=(int)(mx-x-116)/18+(int)(my-y-36)/18*3;
+            var choices=choices();int index=page*12+slot;
+            if(index<choices.size()) {
+                var entry=choices.get(index);
+                container.sendMessage(ContainerAssemblyTable.NET_SELECT,buffer->{buffer.writeIdentifier(entry.getKey());buffer.writeBoolean(entry.getValue()==EnumAssemblyRecipeState.POSSIBLE);});
             }
-            if (state == EnumAssemblyRecipeState.SAVED_ENOUGH) {
-                ICON_SAVED_ENOUGH.drawAt(getArea(i));
-            }
-            if (state == EnumAssemblyRecipeState.SAVED_ENOUGH_ACTIVE) {
-                ICON_SAVED_ENOUGH_ACTIVE.drawAt(getArea(i));
-            }
+            return true;
         }
+        if(button==0 && mx>=x+116 && mx<x+170 && my>=y+108 && my<y+121) {
+            page=Math.max(0,page+(mx<x+143?-1:1));choices();return true;
+        }
+        return super.mouseClicked(mx,my,button);
     }
-
-    @Override
-    protected void drawForegroundLayer() {
-        String title = I18n.format("tile.assemblyTableBlock.name");
-        fontRenderer.drawString(title, guiLeft + (xSize - fontRenderer.getStringWidth(title)) / 2, guiTop + 15, 0x404040);
+    @Override public boolean mouseScrolled(double mx,double my,double amount) {
+        if(mx>=x+114 && mx<x+172 && my>=y+34 && my<y+121) {page=Math.max(0,page+(amount<0?1:-1));choices();return true;}
+        return super.mouseScrolled(mx,my,amount);
     }
-
-    @Override
-    protected void mouseClicked(int mouseX, int mouseY, int mouseButton) throws IOException {
-        super.mouseClicked(mouseX, mouseY, mouseButton);
-        if (mouseButton == 0) {
-            for (int i = 0; i < container.tile.recipesStates.size(); i++) {
-                TileAssemblyTable.AssemblyInstruction instruction = new ArrayList<>(container.tile.recipesStates.keySet()).get(i);
-                EnumAssemblyRecipeState state = new ArrayList<>(container.tile.recipesStates.values()).get(i);
-                if (getArea(i).contains(mouseX, mouseY)) {
-                    container.tile.sendRecipeStateToServer(
-                            instruction,
-                            state == EnumAssemblyRecipeState.POSSIBLE
-                                    ? EnumAssemblyRecipeState.SAVED
-                                    : EnumAssemblyRecipeState.POSSIBLE
-                    );
-                }
+    @Override public void render(DrawContext context,int mx,int my,float delta) {
+        super.render(context,mx,my,delta);
+        if(mx>=x+116 && mx<x+170 && my>=y+36 && my<y+108) {
+            int index=page*12+(mx-x-116)/18+(my-y-36)/18*3;var choices=choices();
+            if(index<choices.size()) {
+                var entry=choices.get(index);var output=container.tile.preview(entry.getKey());
+                var tooltip=new ArrayList<>(output.getTooltip(client.player,net.minecraft.client.item.TooltipContext.Default.BASIC));
+                tooltip.add(Text.translatable(entry.getValue()==EnumAssemblyRecipeState.POSSIBLE?"gui.buildcraftsilicon.assembly.select":"gui.buildcraftsilicon.assembly.remove"));
+                context.drawTooltip(textRenderer,tooltip,Optional.empty(),mx,my);
             }
         }
     }

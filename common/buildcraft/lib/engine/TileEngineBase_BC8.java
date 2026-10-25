@@ -2,39 +2,40 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
 
 package buildcraft.lib.engine;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 
 import javax.annotation.Nonnull;
 
-import net.minecraft.block.Block;
-import net.minecraft.entity.EntityLivingBase;
-import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumActionResult;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.ITickable;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.world.biome.Biome;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
 
-import net.minecraftforge.common.capabilities.Capability;
-import net.minecraftforge.energy.CapabilityEnergy;
-import net.minecraftforge.energy.IEnergyStorage;
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.block.entity.BlockEntityTicker;
+import net.minecraft.block.entity.BlockEntityType;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.ActionResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.world.World;
+import net.minecraft.world.biome.Biome;
 
 import buildcraft.api.enums.EnumPowerStage;
 import buildcraft.api.mj.IMjConnector;
 import buildcraft.api.mj.IMjReceiver;
 import buildcraft.api.mj.IMjRedstoneReceiver;
 import buildcraft.api.mj.MjAPI;
-import buildcraft.api.mj.MjCapabilityHelper;
 import buildcraft.api.mj.MjToRfAutoConvertor;
 import buildcraft.api.tiles.IDebuggable;
 
@@ -46,8 +47,10 @@ import buildcraft.lib.misc.collect.OrderedEnumMap;
 import buildcraft.lib.misc.data.ModelVariableData;
 import buildcraft.lib.net.PacketBufferBC;
 import buildcraft.lib.tile.TileBC_Neptune;
+import buildcraft.lib.tile.TileBC_Neptune.NetSide;
 
-public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITickable, IDebuggable, IEngineLikeForLedger {
+// Engines push MJ through the sided MJ connector lookup. Full in-world engine verification is pending.
+public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements buildcraft.lib.tile.TickingBlockEntity, IDebuggable, IEngineLikeForLedger {
 
     /** Heat per {@link MjAPI#MJ}. */
     public static final double HEAT_PER_MJ = 0.0023;
@@ -58,62 +61,62 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
 
     @Nonnull
     public final IMjConnector mjConnector = createConnector();
-    private final MjCapabilityHelper mjCaps = new MjCapabilityHelper(mjConnector);
 
-    protected double heat = MIN_HEAT;// TODO: sync gui data
-    protected long power = 0;// TODO: sync gui data
+    protected double heat = MIN_HEAT;
+    protected long power = 0;
     private long lastPower = 0;
     /** Increments from 0 to 1. Above 0.5 all of the held power is emitted. */
     private float progress, lastProgress;
     private int progressPart = 0;
 
     protected EnumPowerStage powerStage = EnumPowerStage.BLUE;
-    protected EnumFacing currentDirection = EnumFacing.UP;
+    protected Direction currentDirection = Direction.UP;
 
-    public long currentOutput;// TODO: sync gui data
+    public long currentOutput;
     public boolean isRedstonePowered = false;
     protected boolean isPumping = false;
 
     /** The model variables, used to keep track of the various state-based variables. */
     public final ModelVariableData clientModelData = new ModelVariableData();
 
-    // Needed: Power stored
-
-    public TileEngineBase_BC8() {}
+    public TileEngineBase_BC8(BlockEntityType<?> type, BlockPos pos, BlockState state) {
+        super(type, pos, state);
+    }
 
     @Override
-    public void readFromNBT(NBTTagCompound nbt) {
+    public void readFromNBT(NbtCompound nbt) {
         super.readFromNBT(nbt);
-        currentDirection = NBTUtilBC.readEnum(nbt.getTag("currentDirection"), EnumFacing.class);
+        currentDirection = NBTUtilBC.readEnum(nbt.get("currentDirection"), Direction.class);
         if (currentDirection == null) {
-            currentDirection = EnumFacing.UP;
+            currentDirection = Direction.UP;
         }
         isRedstonePowered = nbt.getBoolean("isRedstonePowered");
         heat = nbt.getDouble("heat");
-        power = nbt.getLong("power");
+        heat = Double.isFinite(heat) ? Math.max(MIN_HEAT, Math.min(MAX_HEAT, heat)) : MIN_HEAT;
+        power = Math.max(0, Math.min(getMaxPower(), nbt.getLong("power")));
         progress = nbt.getFloat("progress");
-        progressPart = nbt.getInteger("progressPart");
+        progress = Float.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0;
+        progressPart = Math.max(0, Math.min(2, nbt.getInt("progressPart")));
     }
 
     @Override
-    public NBTTagCompound writeToNBT(NBTTagCompound nbt) {
-        super.writeToNBT(nbt);
-        nbt.setTag("currentDirection", NBTUtilBC.writeEnum(currentDirection));
-        nbt.setBoolean("isRedstonePowered", isRedstonePowered);
-        nbt.setDouble("heat", heat);
-        nbt.setLong("power", power);
-        nbt.setFloat("progress", progress);
-        nbt.setInteger("progressPart", progressPart);
-        return nbt;
+    public void writeNbt(NbtCompound nbt) {
+        super.writeNbt(nbt);
+        nbt.put("currentDirection", NBTUtilBC.writeEnum(currentDirection));
+        nbt.putBoolean("isRedstonePowered", isRedstonePowered);
+        nbt.putDouble("heat", heat);
+        nbt.putLong("power", power);
+        nbt.putFloat("progress", progress);
+        nbt.putInt("progressPart", progressPart);
     }
 
     @Override
-    public void readPayload(int id, PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
+    public void readPayload(int id, PacketBufferBC buffer, NetSide side, Object ctx) throws IOException {
         super.readPayload(id, buffer, side, ctx);
-        if (side == Side.CLIENT) {
+        if (side == NetSide.CLIENT) {
             if (id == NET_RENDER_DATA) {
                 isPumping = buffer.readBoolean();
-                currentDirection = buffer.readEnumValue(EnumFacing.class);
+                currentDirection = buffer.readEnumValue(Direction.class);
                 powerStage = buffer.readEnumValue(EnumPowerStage.class);
                 progress = buffer.readFloat();
             } else if (id == NET_GUI_DATA) {
@@ -130,9 +133,9 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
     }
 
     @Override
-    public void writePayload(int id, PacketBufferBC buffer, Side side) {
+    public void writePayload(int id, PacketBufferBC buffer, NetSide side) {
         super.writePayload(id, buffer, side);
-        if (side == Side.SERVER) {
+        if (side == NetSide.SERVER) {
             if (id == NET_RENDER_DATA) {
                 buffer.writeBoolean(isPumping);
                 buffer.writeEnumValue(currentDirection);
@@ -151,27 +154,31 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
         }
     }
 
-    public EnumActionResult attemptRotation() {
-        OrderedEnumMap<EnumFacing> possible = VanillaRotationHandlers.ROTATE_FACING;
-        EnumFacing current = currentDirection;
+    // TODO(R.Chen): GAME LOGIC — not verified for Fabric. world.updateNeighborsAlways replaces the Forge
+    // notifyNeighborsRespectDebug call; behaviour parity unconfirmed.
+    public ActionResult attemptRotation() {
+        if (world == null) return ActionResult.FAIL;
+        OrderedEnumMap<Direction> possible = VanillaRotationHandlers.ROTATE_FACING;
+        Direction current = currentDirection;
         for (int i = 0; i < 6; i++) {
             current = possible.next(current);
             if (isFacingReceiver(current)) {
                 if (currentDirection != current) {
                     currentDirection = current;
+                    markDirty();
                     // makeTileCache();
                     sendNetworkUpdate(NET_RENDER_DATA);
                     redrawBlock();
-                    world.notifyNeighborsRespectDebug(getPos(), getBlockType(), true);
-                    return EnumActionResult.SUCCESS;
+                    world.updateNeighborsAlways(getPos(), getCachedState().getBlock());
+                    return ActionResult.SUCCESS;
                 }
-                return EnumActionResult.FAIL;
+                return ActionResult.FAIL;
             }
         }
-        return EnumActionResult.FAIL;
+        return ActionResult.FAIL;
     }
 
-    private boolean isFacingReceiver(EnumFacing dir) {
+    private boolean isFacingReceiver(Direction dir) {
         return getReceiverToPower(dir) != null;
     }
 
@@ -190,26 +197,30 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
         }
         attemptRotation();
         if (currentDirection == null) {
-            currentDirection = EnumFacing.UP;
+            currentDirection = Direction.UP;
         }
     }
 
     @Override
-    public void onPlacedBy(EntityLivingBase placer, ItemStack stack) {
+    public void onPlacedBy(LivingEntity placer, ItemStack stack) {
         super.onPlacedBy(placer, stack);
         currentDirection = null;// Force rotateIfInvalid to always attempt to rotate
         rotateIfInvalid();
     }
 
+    // TODO(R.Chen): GAME LOGIC — World.getBiome returns a RegistryEntry<Biome> in 1.20.1; unwrapped via
+    // .value(). Biome.getTemperature(BlockPos) signature parity unconfirmed.
     protected Biome getBiome() {
         // TODO: Cache this!
-        return world.getBiome(getPos());
+        return world.getBiome(getPos()).value();
     }
 
     /** @return The heat of the current biome, in celsius. */
     protected float getBiomeHeat() {
         Biome biome = getBiome();
-        float temp = biome.getTemperature(getPos());
+        // TODO(R.Chen): getTemperature(BlockPos) is private in 1.20.1; using no-arg overload — positional biome
+        // temperature (elevation scaling) is lost. Restore once Biome internals are accessible or a mixin is added.
+        float temp = biome.getTemperature();
         return Math.max(0, Math.min(30, temp * 15f));
     }
 
@@ -228,7 +239,7 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
 
     @Override
     public final EnumPowerStage getPowerStage() {
-        if (!world.isRemote) {
+        if (world != null && !world.isClient) {
             EnumPowerStage newStage = computePowerStage();
 
             if (powerStage != newStage) {
@@ -278,17 +289,29 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
     @Override
     public void onNeighbourBlockChanged(Block block, BlockPos nehighbour) {
         super.onNeighbourBlockChanged(block, nehighbour);
-        isRedstonePowered = world.isBlockIndirectlyGettingPowered(getPos()) > 0;
+        isRedstonePowered = world.getReceivedRedstonePower(getPos()) > 0;
     }
 
     @Override
-    public void update() {
+    public void onLoad() {
+        super.onLoad();
+        if (world != null && !world.isClient) {
+            isRedstonePowered = world.getReceivedRedstonePower(getPos()) > 0;
+            rotateIfInvalid();
+        }
+    }
+
+    // Step 3: ITickable.update() → BlockEntityTicker pattern. The owning Block must return this ticker from
+    // Block#getTicker(...). The tick BODY below is preserved verbatim game logic — TODO(R.Chen): unverified.
+    public static <T extends TileEngineBase_BC8> BlockEntityTicker<T> ticker() {
+        return (world, pos, state, be) -> be.tick();
+    }
+
+    public void tick() {
         deltaManager.tick();
         if (cannotUpdate()) return;
 
-        boolean overheat = getPowerStage() == EnumPowerStage.OVERHEAT;
-
-        if (world.isRemote) {
+        if (world.isClient) {
             lastProgress = progress;
 
             if (isPumping) {
@@ -298,13 +321,14 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
                     progress = 0;
                 }
             } else if (progress > 0) {
-                progress -= 0.01f;
+                progress = Math.max(0, progress - 0.01f);
             }
             clientModelData.tick();
             return;
         }
 
         lastPower = 0;
+        currentOutput = 0;
 
         if (!isRedstonePowered) {
             if (power > MjAPI.MJ) {
@@ -348,12 +372,10 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
         if (!pulsedPower) {
             if (isRedstonePowered && isActive()) {
                 sendPower(receiver);
-            } else {
-                currentOutput = 0;
             }
         }
 
-        if (!overheat) {
+        if (getPowerStage() != EnumPowerStage.OVERHEAT) {
             burn();
         }
 
@@ -379,7 +401,7 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
         if (receiver != null) {
             long extracted = getPowerToExtract(false);
             if (extracted > 0) {
-                long excess = receiver.receivePower(extracted, false);
+                long excess = Math.max(0, Math.min(extracted, receiver.receivePower(extracted, false)));
                 extractPower(extracted - excess, extracted - excess, true); // Comment out for constant power
                 // currentOutput = extractEnergy(0, needed, true); // Uncomment for constant power
             }
@@ -419,25 +441,28 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
     // TEMP
     @FunctionalInterface
     public interface ITileBuffer {
-        TileEntity getTile();
+        BlockEntity getTile();
     }
 
     /** Temp! This should be replaced with a tile buffer! */
-    public ITileBuffer getTileBuffer(EnumFacing side) {
-        TileEntity tile = world.getTileEntity(getPos().offset(side));
+    public ITileBuffer getTileBuffer(Direction side) {
+        if (world == null || side == null) return () -> null;
+        BlockPos neighbor = getPos().offset(side);
+        BlockEntity tile = world.isChunkLoaded(neighbor) ? world.getBlockEntity(neighbor) : null;
+        if (tile != null && tile.isRemoved()) return () -> null;
         return () -> tile;
     }
 
     @Override
-    public void invalidate() {
-        super.invalidate();
+    public void markRemoved() {
+        super.markRemoved();
         // tileCache = null;
         // checkOrientation = true;
     }
 
     @Override
-    public void validate() {
-        super.validate();
+    public void cancelRemoval() {
+        super.cancelRemoval();
         // tileCache = null;
         // checkOrientation = true;
     }
@@ -453,7 +478,7 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
     //
     // @Override
     // public void doWork(PowerHandler workProvider) {
-    // if (worldObj.isRemote) {
+    // if (worldObj.isClient) {
     // return;
     // }
     //
@@ -461,57 +486,20 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
     // }
 
     public void addPower(long microJoules) {
-        power += microJoules;
-        lastPower += microJoules;
-
-        if (getPowerStage() == EnumPowerStage.OVERHEAT) {
-            // TODO: turn engine off
-            // worldObj.createExplosion(null, xCoord, yCoord, zCoord, explosionRange(), true);
-            // worldObj.setBlockToAir(xCoord, yCoord, zCoord);
-        }
-
-        if (power > getMaxPower()) {
-            power = getMaxPower();
-        }
+        if (microJoules <= 0) return;
+        power += Math.min(microJoules, Math.max(0, getMaxPower() - power));
+        lastPower += Math.min(microJoules, Long.MAX_VALUE - lastPower);
     }
 
     public long extractPower(long min, long max, boolean doExtract) {
-        if (power < min) {
-            return 0;
-        }
-
-        long actualMax;
-
-        if (max > maxPowerExtracted()) {
-            actualMax = maxPowerExtracted();
-        } else {
-            actualMax = max;
-        }
-
-        if (actualMax < min) {
-            return 0;
-        }
-
-        long extracted;
-
-        if (power >= actualMax) {
-            extracted = actualMax;
-
-            if (doExtract) {
-                power -= actualMax;
-            }
-        } else {
-            extracted = power;
-
-            if (doExtract) {
-                power = 0;
-            }
-        }
-
+        if (min < 0 || max < min) return 0;
+        long extracted = Math.max(0, Math.min(power, Math.min(max, maxPowerExtracted())));
+        if (extracted < min) return 0;
+        if (doExtract) power -= extracted;
         return extracted;
     }
 
-    public final boolean isPoweredTile(TileEntity tile, EnumFacing side) {
+    public final boolean isPoweredTile(BlockEntity tile, Direction side) {
         if (tile == null) return false;
         if (tile.getClass() == getClass()) {
             TileEngineBase_BC8 other = (TileEngineBase_BC8) tile;
@@ -520,16 +508,16 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
         return getReceiverToPower(tile, side) != null;
     }
 
-    /** @deprecated Replaced with {@link #getReceiverToPower(EnumFacing)}. */
+    /** @deprecated Replaced with {@link #getReceiverToPower(Direction)}. */
     @Deprecated
-    public IMjReceiver getReceiverToPower(TileEntity tile, EnumFacing side) {
+    public IMjReceiver getReceiverToPower(BlockEntity tile, Direction side) {
         if (tile == null) return null;
-        IMjReceiver rec = tile.getCapability(MjAPI.CAP_RECEIVER, side.getOpposite());
-        if (rec != null && rec.canConnect(mjConnector) && mjConnector.canConnect(rec)) {
+        IMjReceiver rec = MjAPI.getReceiver(mjConnector, MjAPI.findConnector(tile, side.getOpposite()));
+        if (rec != null) {
             return rec;
         } else if (couldPowerRf()) {
-            IEnergyStorage rf = tile.getCapability(CapabilityEnergy.ENERGY, side.getOpposite());
-            return MjToRfAutoConvertor.createReceiver(rf);
+            // STUB(R.Chen): tile.getCapability(CapabilityEnergy.ENERGY, ...) — Forge RF capability.
+            return MjToRfAutoConvertor.createReceiver(null); // TODO(R.Chen): Team Reborn EnergyStorage lookup.
         } else {
             return null;
         }
@@ -541,9 +529,9 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
         return MjAPI.isRfAutoConversionEnabled();
     }
 
-    public IMjReceiver getReceiverToPower(EnumFacing side) {
+    public IMjReceiver getReceiverToPower(Direction side) {
         TileEngineBase_BC8 engine = this;
-        TileEntity next = null;
+        BlockEntity next = null;
 
         for (int len = 0; len <= getMaxChainLength(); len++) {
             next = engine.getTileBuffer(side).getTile();
@@ -576,12 +564,8 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
     }
 
     @Override
-    public <T> T getCapability(@Nonnull Capability<T> capability, EnumFacing facing) {
-        if (facing == currentDirection) {
-            return mjCaps.getCapability(capability, facing);
-        } else {
-            return super.getCapability(capability, facing);
-        }
+    public IMjConnector getMjConnector(Direction side) {
+        return side == currentDirection ? mjConnector : super.getMjConnector(side);
     }
 
     public abstract long getMaxPower();
@@ -619,7 +603,7 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
         return getEnergyStored();
     }
 
-    @SideOnly(Side.CLIENT)
+    @Environment(EnvType.CLIENT)
     public float getProgressClient(float partialTicks) {
         float last = lastProgress;
         float now = progress;
@@ -631,12 +615,14 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
         return interp % 1;
     }
 
-    public EnumFacing getCurrentFacing() {
+    public Direction getCurrentFacing() {
         return currentDirection;
     }
 
+    // TODO(R.Chen): IDebuggable (buildcraft.api.tiles) is un-migrated and still declares Direction; this
+    // override signature uses Direction and will only match once that API is ported.
     @Override
-    public void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
+    public void getDebugInfo(List<String> left, List<String> right, Direction side) {
         left.add("facing = " + currentDirection);
         left.add("heat = " + LocaleUtil.localizeHeat(heat) + " -- " + StringUtilBC.formatSafe("%.2f %%", getHeatLevel()));
         left.add("power = " + LocaleUtil.localizeMj(power));
@@ -645,15 +631,16 @@ public abstract class TileEngineBase_BC8 extends TileBC_Neptune implements ITick
         left.add("last = " + LocaleUtil.localizeMjFlow(lastPower));
     }
 
-    @SideOnly(Side.CLIENT)
+    @Environment(EnvType.CLIENT)
     @Override
-    public void getClientDebugInfo(List<String> left, List<String> right, EnumFacing side) {
+    public void getClientDebugInfo(List<String> left, List<String> right, Direction side) {
         left.add("Current Model Variables:");
         clientModelData.addDebugInfo(left);
     }
 
-    @Override
-    @SideOnly(Side.CLIENT)
+    // STUB(R.Chen): hasFastRenderer() was a Forge BlockEntityRenderer hint; removed @Override since
+    // BlockEntity has no such method in 1.20.1. TODO(R.Chen): port to Fabric rendering API if needed.
+    @Environment(EnvType.CLIENT)
     public boolean hasFastRenderer() {
         return true;
     }

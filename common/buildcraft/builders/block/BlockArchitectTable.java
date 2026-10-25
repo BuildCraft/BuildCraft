@@ -6,12 +6,13 @@ package buildcraft.builders.block;
 
 import java.util.List;
 
-import net.minecraft.block.material.Material;
-import net.minecraft.block.properties.IProperty;
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.EnumHand;
+import buildcraft.lib.compat.MaterialBC;
+import net.minecraft.block.AbstractBlock;
+import net.minecraft.state.property.Property;
+import net.minecraft.block.BlockState;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.Hand;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
 
@@ -25,48 +26,55 @@ import buildcraft.builders.BCBuildersGuis;
 import buildcraft.builders.tile.TileArchitectTable;
 
 public class BlockArchitectTable extends BlockBCTile_Neptune implements IBlockWithFacing {
-    public static final IProperty<Boolean> PROP_VALID = BuildCraftProperties.VALID;
+    public static final Property<Boolean> PROP_VALID = BuildCraftProperties.VALID;
 
     private static final int META_VALID_INDEX = 4;
 
-    public BlockArchitectTable(Material material, String id) {
+    public BlockArchitectTable(AbstractBlock.Settings material, String id) {
         super(material, id);
-        setDefaultState(getDefaultState().withProperty(PROP_VALID, Boolean.TRUE));
+        setDefaultState(getDefaultState().with(PROP_VALID, Boolean.FALSE));
     }
 
     @Override
-    protected void addProperties(List<IProperty<?>> properties) {
+    protected void addProperties(List<Property<?>> properties) {
         super.addProperties(properties);
         properties.add(PROP_VALID);
     }
 
-    @Override
-    public IBlockState getStateFromMeta(int meta) {
-        IBlockState state = super.getStateFromMeta(meta);
-        state = state.withProperty(PROP_VALID, (meta & META_VALID_INDEX) == 0);
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public BlockState getStateFromMeta(int meta) {
+        BlockState state = getDefaultState().with(getFacingProperty(), Direction.fromHorizontal(meta & 3));
+        state = state.with(PROP_VALID, (meta & META_VALID_INDEX) == 0);
         return state;
     }
 
-    @Override
-    public int getMetaFromState(IBlockState state) {
-        return super.getMetaFromState(state) | (state.getValue(PROP_VALID) ? 0 : META_VALID_INDEX);
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public int getMetaFromState(BlockState state) {
+        return state.get(getFacingProperty()).getHorizontal() | (state.get(PROP_VALID) ? 0 : META_VALID_INDEX);
     }
 
     @Override
-    public TileBC_Neptune createTileEntity(World world, IBlockState state) {
-        return new TileArchitectTable();
+    public TileBC_Neptune createBlockEntity(net.minecraft.util.math.BlockPos pos, BlockState state) {
+        return buildcraft.lib.registry.BlockEntityRegistry.create(TileArchitectTable.class, pos, state);
     }
 
     @Override
-    public boolean onBlockActivated(World world, BlockPos pos, IBlockState state, EntityPlayer player, EnumHand hand, EnumFacing side, float hitX, float hitY, float hitZ) {
-        if (!world.isRemote) {
+    public boolean onBlockActivated(World world, BlockPos pos, BlockState state, PlayerEntity player, Hand hand, Direction side, float hitX, float hitY, float hitZ) {
+        if (!world.isClient) {
             BCBuildersGuis.ARCHITECT.openGUI(player, pos);
         }
         return true;
     }
 
     @Override
-    public boolean canBeRotated(World world, BlockPos pos, IBlockState state) {
+    public boolean canBeRotated(World world, BlockPos pos, BlockState state) {
         return false;
+    }
+
+    @Override public void appendTooltip(net.minecraft.item.ItemStack stack, net.minecraft.world.BlockView world,
+            List<net.minecraft.text.Text> tooltip, net.minecraft.client.item.TooltipContext context) {
+        super.appendTooltip(stack, world, tooltip, context);
+        tooltip.add(net.minecraft.text.Text.translatable("block.buildcraftbuilders.architect.tip"));
+        tooltip.add(net.minecraft.text.Text.literal("Remake by FelixMantra").formatted(net.minecraft.util.Formatting.GOLD));
     }
 }

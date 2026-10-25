@@ -6,7 +6,7 @@
 
 package buildcraft.lib.inventory.filter;
 
-import net.minecraftforge.fluids.FluidStack;
+import buildcraft.lib.compat.FluidStackBC;
 
 import buildcraft.api.core.IFluidFilter;
 
@@ -18,8 +18,11 @@ public class InvertedFluidFilter implements IFluidFilter {
         this.delegate = delegate;
     }
 
+    public boolean matches(FluidStackBC fluid) {
+        return matches(fluid.getFluidVariant(), fluid.getAmount());
+    }
     @Override
-    public boolean matches(FluidStack fluid) {
-        return !delegate.matches(fluid);
+    public boolean matches(net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant fluid, long amount) {
+        return !delegate.matches(fluid, amount);
     }
 }

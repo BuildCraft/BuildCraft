@@ -11,12 +11,12 @@ import java.util.List;
 
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.world.WorldServer;
+import net.minecraft.server.world.ServerWorld;
 
-import net.minecraftforge.common.util.FakePlayer;
+import net.fabricmc.fabric.api.entity.FakePlayer;
 
-import buildcraft.api.core.BuildCraftAPI;
 import buildcraft.api.template.TemplateApi;
+import buildcraft.lib.misc.FakePlayerProvider;
 
 public class TemplateBuilder extends SnapshotBuilder<ITileForTemplateBuilder> {
     public TemplateBuilder(ITileForTemplateBuilder tile) {
@@ -40,7 +40,7 @@ public class TemplateBuilder extends SnapshotBuilder<ITileForTemplateBuilder> {
 
     @Override
     protected boolean canPlace(BlockPos blockPos) {
-        return tile.getWorldBC().isAirBlock(blockPos);
+        return tile.getWorldBC().isAir(blockPos);
     }
 
     @Override
@@ -50,38 +50,51 @@ public class TemplateBuilder extends SnapshotBuilder<ITileForTemplateBuilder> {
 
     @Override
     protected boolean hasEnoughToPlaceItems(BlockPos blockPos) {
-        return !tile.getInvResources().extract(null, 1, 1, true).isEmpty();
+        return !tile.getInvResources().extract(stack -> stack.getItem() instanceof net.minecraft.item.BlockItem, 1, 1, true).isEmpty();
     }
 
-    @Override
+    @Override public ItemStack previewItem(BlockPos pos) {
+        ItemStack stack = tile.getInvResources().extract(value -> value.getItem() instanceof net.minecraft.item.BlockItem, 1, 1, true);
+        return stack.isEmpty() ? ItemStack.EMPTY : new ItemStack(stack.getItem());
+    }
+
     protected List<ItemStack> getToPlaceItems(BlockPos blockPos) {
-        return Collections.singletonList(tile.getInvResources().extract(null, 1, 1, false));
+        ItemStack stack = tile.getInvResources().extract(value -> value.getItem() instanceof net.minecraft.item.BlockItem, 1, 1, false);
+        return stack.isEmpty() ? null : Collections.singletonList(stack);
     }
 
-    @Override
     protected boolean doPlaceTask(PlaceTask placeTask) {
-        FakePlayer fakePlayer = BuildCraftAPI.fakePlayerProvider.getFakePlayer(
-            (WorldServer) tile.getWorldBC(),
+        FakePlayer fakePlayer = FakePlayerProvider.INSTANCE.getFakePlayer(
+            (ServerWorld) tile.getWorldBC(),
             tile.getOwner(),
             tile.getBuilderPos()
         );
-        fakePlayer.setHeldItem(fakePlayer.getActiveHand(), placeTask.items.get(0));
-        return TemplateApi.templateRegistry.handle(
-            tile.getWorldBC(),
-            placeTask.pos,
-            fakePlayer,
-            placeTask.items.get(0)
-        );
+        ItemStack previous = fakePlayer.getMainHandStack();
+        fakePlayer.setStackInHand(net.minecraft.util.Hand.MAIN_HAND, placeTask.required.get(0));
+        try {
+            boolean placed = TemplateApi.templateRegistry.handle(tile.getWorldBC(), placeTask.pos,
+                fakePlayer, placeTask.required.get(0));
+            // Handlers may replace the held stack with a container remainder.
+            placeTask.required.set(0, fakePlayer.getMainHandStack());
+            if (placed) acceptDrops(placeTask.required);
+            return placed;
+        } finally {
+            fakePlayer.setStackInHand(net.minecraft.util.Hand.MAIN_HAND, previous);
+        }
     }
 
     @Override
-    protected void cancelPlaceTask(PlaceTask placeTask) {
-        super.cancelPlaceTask(placeTask);
-        tile.getInvResources().insert(placeTask.items.get(0), false, false);
+    protected boolean executePlacement(BlockPos pos) {
+        List<ItemStack> items = getToPlaceItems(pos);
+        if (items == null) return false;
+        PlaceTask task = new PlaceTask(pos, items);
+        boolean placed = doPlaceTask(task);
+        if (!placed) acceptDrops(task.required);
+        return placed;
     }
 
     @Override
     protected boolean isBlockCorrect(BlockPos blockPos) {
-        return !isAir(blockPos) && !tile.getWorldBC().isAirBlock(blockPos);
+        return !isAir(blockPos) && !tile.getWorldBC().isAir(blockPos);
     }
 }

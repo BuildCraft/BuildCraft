@@ -1,148 +1,45 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.builders.client.render;
 
-import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.List;
-
+import java.util.LinkedHashSet;
 import javax.vecmath.Point3f;
-
-import org.lwjgl.opengl.GL11;
-
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.BufferBuilder;
-import net.minecraft.client.renderer.GlStateManager;
-import net.minecraft.client.renderer.Tessellator;
-import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.ResourceLocation;
-import net.minecraft.util.math.AxisAlignedBB;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Vec3d;
-
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.render.*;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.math.*;
+import buildcraft.builders.client.ClientArchitectTables;
 import buildcraft.lib.client.model.ModelUtil;
 import buildcraft.lib.client.render.DetachedRenderer;
 
-import buildcraft.builders.BCBuildersConfig;
-import buildcraft.builders.client.ClientArchitectTables;
-
-@SideOnly(Side.CLIENT)
+/** Translucent, fading scan surfaces clipped to their architect's actual bounds. */
 public enum RenderArchitectTables implements DetachedRenderer.IDetachedRenderer {
     INSTANCE;
-
-    @Override
-    public void render(EntityPlayer player, float partialTicks) {
-        List<AxisAlignedBB> boxes = new ArrayList<>(ClientArchitectTables.BOXES.keySet());
-        boxes.sort(
-            Comparator.<AxisAlignedBB>comparingDouble(bb ->
-                bb.getCenter().distanceTo(player.getPositionVector())
-            ).reversed()
-        );
-        List<BlockPos> poses = new ArrayList<>(ClientArchitectTables.SCANNED_BLOCKS.keySet());
-        poses.sort(
-            Comparator.<BlockPos>comparingDouble(pos ->
-                new Vec3d(pos).distanceTo(player.getPositionVector())
-            ).reversed()
-        );
-
-        final boolean __STENCIL = BCBuildersConfig.enableStencil && Minecraft.getMinecraft().getFramebuffer().isStencilEnabled();
-
-        for (AxisAlignedBB bb : boxes) {
-            if (__STENCIL) {
-            GL11.glStencilMask(0xff);
-            GL11.glClearStencil(1);
-            GlStateManager.clear(GL11.GL_STENCIL_BUFFER_BIT);
-            GL11.glEnable(GL11.GL_STENCIL_TEST);
-
-            GL11.glStencilFunc(GL11.GL_ALWAYS, 1, 0xFF);
-            GL11.glStencilOp(GL11.GL_ZERO, GL11.GL_ZERO, GL11.GL_REPLACE);
-            GL11.glStencilMask(0xFF);
-            GL11.glDepthMask(false);
-            GL11.glColorMask(false, false, false, false);
-            }
-            BufferBuilder buffer = Tessellator.getInstance().getBuffer();
-            if (__STENCIL) {
-            buffer.begin(GL11.GL_QUADS, DefaultVertexFormats.POSITION);
-            bb = bb.grow(0.01);
-            buffer.pos(bb.minX, bb.maxY, bb.minZ).endVertex();
-            buffer.pos(bb.maxX, bb.maxY, bb.minZ).endVertex();
-            buffer.pos(bb.maxX, bb.minY, bb.minZ).endVertex();
-            buffer.pos(bb.minX, bb.minY, bb.minZ).endVertex();
-            buffer.pos(bb.minX, bb.minY, bb.maxZ).endVertex();
-            buffer.pos(bb.maxX, bb.minY, bb.maxZ).endVertex();
-            buffer.pos(bb.maxX, bb.maxY, bb.maxZ).endVertex();
-            buffer.pos(bb.minX, bb.maxY, bb.maxZ).endVertex();
-            buffer.pos(bb.minX, bb.minY, bb.minZ).endVertex();
-            buffer.pos(bb.maxX, bb.minY, bb.minZ).endVertex();
-            buffer.pos(bb.maxX, bb.minY, bb.maxZ).endVertex();
-            buffer.pos(bb.minX, bb.minY, bb.maxZ).endVertex();
-            buffer.pos(bb.minX, bb.maxY, bb.maxZ).endVertex();
-            buffer.pos(bb.maxX, bb.maxY, bb.maxZ).endVertex();
-            buffer.pos(bb.maxX, bb.maxY, bb.minZ).endVertex();
-            buffer.pos(bb.minX, bb.maxY, bb.minZ).endVertex();
-            buffer.pos(bb.minX, bb.minY, bb.maxZ).endVertex();
-            buffer.pos(bb.minX, bb.maxY, bb.maxZ).endVertex();
-            buffer.pos(bb.minX, bb.maxY, bb.minZ).endVertex();
-            buffer.pos(bb.minX, bb.minY, bb.minZ).endVertex();
-            buffer.pos(bb.maxX, bb.minY, bb.minZ).endVertex();
-            buffer.pos(bb.maxX, bb.maxY, bb.minZ).endVertex();
-            buffer.pos(bb.maxX, bb.maxY, bb.maxZ).endVertex();
-            buffer.pos(bb.maxX, bb.minY, bb.maxZ).endVertex();
-            Tessellator.getInstance().draw();
-            GL11.glStencilMask(0x00);
-            GL11.glDepthMask(true);
-            GL11.glColorMask(true, true, true, true);
-            }
-            GlStateManager.disableDepth();
-            if (__STENCIL) {
-            GL11.glStencilFunc(GL11.GL_EQUAL, 1, 0xFF);
-            }
-            GlStateManager.enableBlend();
-            GlStateManager.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA);
-            Minecraft.getMinecraft().renderEngine.bindTexture(
-                new ResourceLocation(
-                    "buildcraftbuilders",
-                    "textures/blocks/scan.png"
-                )
-            );
-            buffer.begin(GL11.GL_QUADS, DefaultVertexFormats.BLOCK);
-            for (BlockPos pos : poses) {
-                if (!bb.intersects(new AxisAlignedBB(pos))) {
-                    continue;
+    private static final Identifier TEXTURE = new Identifier("buildcraftbuilders", "textures/blocks/scan.png");
+    @Override public void render(float delta) {
+        var context = DetachedRenderer.context();
+        Vec3d camera = context.camera().getPos();
+        var consumers = MinecraftClient.getInstance().getBufferBuilders().getEntityVertexConsumers();
+        var vertices = consumers.getBuffer(RenderLayer.getEntityTranslucent(TEXTURE));
+        var positions = ClientArchitectTables.SCANNED_BLOCKS.keySet().stream()
+            .filter(pos -> Vec3d.ofCenter(pos).squaredDistanceTo(camera) <= 256*256)
+            .sorted(Comparator.<BlockPos>comparingDouble(pos -> Vec3d.ofCenter(pos).squaredDistanceTo(camera)).reversed()).toList();
+        for (BlockPos pos : positions) {
+            Box block = new Box(pos);
+            var clipped = new LinkedHashSet<Box>();
+            for (Box box : ClientArchitectTables.BOXES.keySet()) if (box.intersects(block)) clipped.add(box.intersection(block));
+            int alpha = MathHelper.clamp(ClientArchitectTables.SCANNED_BLOCKS.get(pos)*50/ClientArchitectTables.START_SCANNED_BLOCK_VALUE, 0, 50);
+            for (Box area : clipped) {
+                // A slight offset keeps the scan overlay from fighting the scanned block's surface.
+                Box bounds = area.expand(.002);
+                Vec3d center = bounds.getCenter().subtract(camera);
+                for (Direction face : Direction.values()) {
+                    var quad = ModelUtil.createFace(face, new Point3f((float)center.x, (float)center.y, (float)center.z),
+                        new Point3f((float)(bounds.maxX-bounds.minX)/2, (float)(bounds.maxY-bounds.minY)/2, (float)(bounds.maxZ-bounds.minZ)/2),
+                        new ModelUtil.UvFaceData(0, 0, 1, 1));
+                    quad.colouri(255, 255, 255, alpha);
+                    quad.render(vertices, context.matrixStack().peek(), LightmapTextureManager.MAX_LIGHT_COORDINATE, OverlayTexture.DEFAULT_UV);
                 }
-                for (EnumFacing face : EnumFacing.VALUES) {
-                    ModelUtil.createFace(
-                        face,
-                        new Point3f(pos.getX() + 0.5F, pos.getY() + 0.5F, pos.getZ() + 0.5F),
-                        new Point3f(0.5F, 0.5F, 0.5F),
-                        new ModelUtil.UvFaceData(0, 0, 1, 1)
-                    )
-                        .lighti(15, 15)
-                        .colouri(
-                            255,
-                            255,
-                            255,
-                            ClientArchitectTables.SCANNED_BLOCKS.get(pos)
-                                * 50
-                                / ClientArchitectTables.START_SCANNED_BLOCK_VALUE
-                        )
-                        .render(buffer);
-                }
-            }
-            Tessellator.getInstance().draw();
-            GlStateManager.disableBlend();
-            GlStateManager.enableDepth();
-            if (__STENCIL) {
-            GL11.glDisable(GL11.GL_STENCIL_TEST);
             }
         }
     }

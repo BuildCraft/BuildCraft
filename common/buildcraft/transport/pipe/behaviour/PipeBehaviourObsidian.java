@@ -1,231 +1,117 @@
 /*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ * Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0
+ * Native Fabric entity collection. Remake by FelixMantra.
  */
-
 package buildcraft.transport.pipe.behaviour;
 
-import java.util.List;
-import java.util.WeakHashMap;
-
-import javax.annotation.Nonnull;
-
-import net.minecraft.entity.Entity;
-import net.minecraft.entity.EntityLivingBase;
-import net.minecraft.entity.item.EntityItem;
-import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.math.AxisAlignedBB;
-
-import net.minecraftforge.common.capabilities.Capability;
-
-import buildcraft.api.inventory.IItemTransactor;
-import buildcraft.api.mj.IMjConnector;
-import buildcraft.api.mj.IMjRedstoneReceiver;
-import buildcraft.api.mj.MjAPI;
-import buildcraft.api.mj.MjCapabilityHelper;
-import buildcraft.api.transport.pipe.IFlowFluid;
-import buildcraft.api.transport.pipe.IFlowItems;
-import buildcraft.api.transport.pipe.IPipe;
-import buildcraft.api.transport.pipe.PipeBehaviour;
-import buildcraft.api.transport.pipe.PipeEventHandler;
-import buildcraft.api.transport.pipe.PipeEventItem;
-import buildcraft.api.transport.pipe.PipeFlow;
-
+import java.util.*;
+import buildcraft.api.mj.*;
+import buildcraft.api.transport.pipe.*;
 import buildcraft.lib.inventory.ItemTransactorHelper;
-import buildcraft.lib.inventory.filter.StackFilter;
-import buildcraft.lib.misc.BoundingBoxUtil;
-import buildcraft.lib.misc.VecUtil;
+import buildcraft.lib.misc.InventoryUtil;
+import buildcraft.lib.mj.TransactionalMjReceiver;
+import buildcraft.transport.tile.TilePipeHolder;
+import net.fabricmc.fabric.api.transfer.v1.transaction.*;
+import net.fabricmc.fabric.api.transfer.v1.transaction.base.SnapshotParticipant;
+import net.minecraft.entity.*;
+import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.math.*;
 
-public class PipeBehaviourObsidian extends PipeBehaviour implements IMjRedstoneReceiver {
-    private static final long POWER_PER_ITEM = MjAPI.MJ / 2;
-    private static final long POWER_PER_METRE = MjAPI.MJ / 4;
-
-    private static final double INSERT_SPEED = 0.04;
-    private static final int DROP_GAP = 20;
-
-    private final MjCapabilityHelper mjCaps = new MjCapabilityHelper(this);
-    /** Map of recently dropped item to the tick when it can be picked up */
-    private final WeakHashMap<EntityItem, Long> entityDropTime = new WeakHashMap<>();
-    private int toWaitTicks = 0;
-
-    public PipeBehaviourObsidian(IPipe pipe) {
-        super(pipe);
-    }
-
-    public PipeBehaviourObsidian(IPipe pipe, NBTTagCompound nbt) {
-        super(pipe, nbt);
-        // Saves us from writing out the entity item's ID
-        toWaitTicks = DROP_GAP;
-    }
-
-    @Override
-    public NBTTagCompound writeToNbt() {
-        NBTTagCompound nbt = super.writeToNbt();
-        return nbt;
-    }
-
-    @Override
-    public void onTick() {
-        if (pipe.getHolder().getPipeWorld().isRemote) {
-            return;
+/** A single connected output collects collisions for free, or scans four forward planes using MJ. */
+public class PipeBehaviourObsidian extends PipeBehaviour implements IMjRedstoneReceiver, TransactionalMjReceiver {
+    private static final long POWER_PER_ITEM=MjAPI.MJ/2,POWER_PER_METRE=MjAPI.MJ/4;
+    private static final int DROP_GAP=20;
+    private static final double INSERT_SPEED=.04;
+    private final WeakHashMap<ItemEntity,Long> dropped=new WeakHashMap<>();
+    private int reloadDelay;
+    private record Pending(ItemStack stack,Direction from) {}
+    private final List<Pending> pending=new ArrayList<>();
+    private final SnapshotParticipant<List<Pending>> snapshots=new SnapshotParticipant<>(){
+        @Override protected List<Pending> createSnapshot(){return List.copyOf(pending);}
+        @Override protected void readSnapshot(List<Pending> state){pending.clear();pending.addAll(state);}
+        @Override protected void onFinalCommit(){
+            var committed=List.copyOf(pending);pending.clear();
+            for(var entry:committed){
+                if(live() && pipe.getFlow() instanceof IFlowItems flow)flow.insertItemsForce(entry.stack(),entry.from(),null,INSERT_SPEED);
+                else InventoryUtil.drop(pipe.getHolder().getPipeWorld(),pipe.getHolder().getPipePos(),entry.stack());
+            }
+            pipe.getHolder().getPipeTile().markDirty();
         }
-        toWaitTicks--;
-        if (toWaitTicks > 0) {
-            return;
-        } else {
-            toWaitTicks = 0;
+    };
+    public PipeBehaviourObsidian(IPipe pipe){super(pipe);}
+    public PipeBehaviourObsidian(IPipe pipe,NbtCompound nbt){super(pipe,nbt);reloadDelay=DROP_GAP;}
+    private boolean live(){
+        return pipe.getHolder() instanceof TilePipeHolder holder && holder.isStorageAvailable() && holder.getPipe()==pipe
+            && holder.getWorld()!=null && !holder.getWorld().isClient;
+    }
+    @Override public void onTick(){if(live() && reloadDelay>0)reloadDelay--;}
+    @Override public boolean canConnect(Direction face,PipeBehaviour other){return !(other instanceof PipeBehaviourObsidian);}
+    @Override public IMjConnector getMjConnector(Direction facing){return this;}
+    @Override public boolean canConnect(IMjConnector other){return true;}
+    @Override public boolean canReceive(){return live();}
+    private Direction openFace(){
+        Direction open=null;
+        for(var face:Direction.values())if(pipe.isConnected(face)){
+            if(open!=null)return null;open=face.getOpposite();
+        }
+        if(open!=null){var plug=pipe.getHolder().getPluggable(open);if(plug!=null && plug.isBlocking())return null;}
+        return open;
+    }
+    protected Box getSuckingBox(Direction face,int distance){
+        var center=Vec3d.ofCenter(pipe.getHolder().getPipePos());
+        var box=new Box(center.x-.4,center.y-.4,center.z-.4,center.x+.4,center.y+.4,center.z+.4)
+            .offset(face.getOffsetX()*distance,face.getOffsetY()*distance,face.getOffsetZ()*distance);
+        return switch(face.getAxis()){
+            case X -> box.expand(.5,distance,distance);
+            case Y -> box.expand(distance,.5,distance);
+            case Z -> box.expand(distance,distance,.5);
+        };
+    }
+    @Override public void onEntityCollide(Entity entity){
+        if(!live() || reloadDelay>0)return;
+        var face=openFace();if(face==null)return;
+        try(var transaction=Transaction.openNested(Transaction.getCurrentUnsafe())){
+            collect(entity,face,0,true,transaction);transaction.commit();
         }
     }
-
-    @Override
-    public boolean canConnect(EnumFacing face, PipeBehaviour other) {
-        return !(other instanceof PipeBehaviourObsidian);
+    private long collect(Entity entity,Direction face,long power,boolean free,TransactionContext transaction){
+        var world=pipe.getHolder().getPipeWorld();
+        if(entity.isRemoved() || entity instanceof LivingEntity || entity.getWorld()!=world || !world.isChunkLoaded(entity.getBlockPos())
+            || !(pipe.getFlow() instanceof IFlowItems))return power;
+        if(entity instanceof ItemEntity item && dropped.getOrDefault(item,Long.MIN_VALUE)>world.getTime())return power;
+        double distance=entity.getPos().distanceTo(Vec3d.ofCenter(pipe.getHolder().getPipePos()));
+        if(!Double.isFinite(distance))return power;
+        long cost=free?0:(long)(Math.max(1,distance)*POWER_PER_METRE+POWER_PER_ITEM);
+        int max=free?Integer.MAX_VALUE:(int)Math.min(Integer.MAX_VALUE,power/cost);
+        if(max<=0)return power;
+        var transactor=ItemTransactorHelper.getTransactorForEntity(entity,face.getOpposite());
+        var extracted=transactor.extract(null,1,max,false);
+        if(extracted.isEmpty())return power;
+        snapshots.updateSnapshots(transaction);pending.add(new Pending(extracted.copy(),face));
+        return power-cost*extracted.getCount();
     }
-
-    @Override
-    public void onEntityCollide(Entity entity) {
-        if (pipe.getHolder().getPipeWorld().isRemote) {
-            return;
-        }
-        EnumFacing openFace = getOpenFace();
-        if (openFace != null) {
-            trySuckEntity(entity, openFace, Long.MAX_VALUE, false);
-        }
-    }
-
-    private EnumFacing getOpenFace() {
-        EnumFacing openFace = null;
-        for (EnumFacing face : EnumFacing.VALUES) {
-            if (pipe.isConnected(face)) {
-                if (openFace == null) {
-                    openFace = face.getOpposite();
-                } else {
-                    return null;
-                }
+    @PipeEventHandler public void onPipeDrop(PipeEventItem.Drop event){dropped.put(event.getEntity(),pipe.getHolder().getPipeWorld().getTime()+DROP_GAP);}
+    private long scan(long power,TransactionContext transaction){
+        if(power<=0 || !live() || reloadDelay>0)return power;
+        var face=openFace();if(face==null)return power;
+        for(int distance=1;distance<=4;distance++){
+            var entities=pipe.getHolder().getPipeWorld().getOtherEntities(null,getSuckingBox(face,distance));
+            for(var entity:entities){
+                long left=collect(entity,face,power,false,transaction);
+                if(left<power)return left;
             }
         }
-        return openFace;
+        // Preserve the original empty-scan cost without accepting more energy than was offered.
+        return power-Math.min(power,MjAPI.MJ);
     }
-
-    protected AxisAlignedBB getSuckingBox(EnumFacing openFace, int distance) {
-        AxisAlignedBB bb = BoundingBoxUtil.makeAround(VecUtil.convertCenter(pipe.getHolder().getPipePos()), 0.4);
-        switch (openFace) {
-            default:
-            case WEST:
-                return bb.offset(-distance, 0, 0).grow(0.5, distance, distance);
-            case EAST:
-                return bb.offset(distance, 0, 0).grow(0.5, distance, distance);
-            case DOWN:
-                return bb.offset(0, -distance, 0).grow(distance, 0.5, distance);
-            case UP:
-                return bb.offset(0, distance, 0).grow(distance, 0.5, distance);
-            case NORTH:
-                return bb.offset(0, 0, -distance).grow(distance, distance, 0.5);
-            case SOUTH:
-                return bb.offset(0, 0, distance).grow(distance, distance, 0.5);
+    @Override public long getPowerRequested(){long offered=512*MjAPI.MJ;return offered-receivePower(offered,true);}
+    @Override public long receivePower(long power,boolean simulate){
+        try(var transaction=Transaction.openNested(Transaction.getCurrentUnsafe())){
+            long left=scan(power,transaction);if(!simulate)transaction.commit();return left;
         }
     }
-
-    /** @return The left over power */
-    protected long trySuckEntity(Entity entity, EnumFacing faceFrom, long power, boolean simulate) {
-        if (entity.isDead || entity instanceof EntityLivingBase) {
-            return power;
-        }
-
-        Long tickPickupObj = entityDropTime.get(entity);
-        if (tickPickupObj != null) {
-            long tickPickup = tickPickupObj;
-            long tickNow = pipe.getHolder().getPipeWorld().getTotalWorldTime();
-            if (tickNow < tickPickup) {
-                return power;
-            } else {
-                entityDropTime.remove(entity);
-            }
-        }
-
-        PipeFlow flow = pipe.getFlow();
-
-        IFlowItems flowItem = flow instanceof IFlowItems ? (IFlowItems) flow : null;
-        IFlowFluid flowFluid = flow instanceof IFlowFluid ? (IFlowFluid) flow : null;
-
-        IItemTransactor transactor = ItemTransactorHelper.getTransactorForEntity(entity, faceFrom.getOpposite());
-
-        if (flowItem != null) {
-            long powerReqPerItem;
-            int max;
-            if (power == Long.MAX_VALUE) {
-                max = Integer.MAX_VALUE;
-                powerReqPerItem = 0;
-            } else {
-                double distance = Math.sqrt(entity.getDistanceSqToCenter(pipe.getHolder().getPipePos()));
-                powerReqPerItem = (long) (Math.max(1, distance) * POWER_PER_METRE + POWER_PER_ITEM);
-                max = (int) (power / powerReqPerItem);
-            }
-            ItemStack extracted = transactor.extract(StackFilter.ALL, 1, max, simulate);
-            if (!extracted.isEmpty()) {
-                if (!simulate) {
-                    flowItem.insertItemsForce(extracted, faceFrom, null, INSERT_SPEED);
-                }
-                return power - powerReqPerItem * extracted.getCount();
-            }
-        }
-        if (flowFluid != null) {
-            // TODO: Fluid extraction!
-        }
-        return power;
-    }
-
-    @PipeEventHandler
-    public void onPipeDrop(PipeEventItem.Drop drop) {
-        entityDropTime.put(drop.getEntity(), pipe.getHolder().getPipeWorld().getTotalWorldTime() + DROP_GAP);
-    }
-
-    // IMjRedstoneReceiver
-
-    @Override
-    public boolean canConnect(@Nonnull IMjConnector other) {
-        return true;
-    }
-
-    @Override
-    public long getPowerRequested() {
-        final long power = 512 * MjAPI.MJ;
-        return power - receivePower(power, true);
-    }
-
-    @Override
-    public long receivePower(long microJoules, boolean simulate) {
-        if (toWaitTicks > 0) {
-            return microJoules;
-        }
-        EnumFacing openFace = getOpenFace();
-        if (openFace == null) {
-            return microJoules;
-        }
-
-        for (int d = 1; d < 5; d++) {
-            AxisAlignedBB aabb = getSuckingBox(openFace, d);
-            List<Entity> discoveredEntities = pipe.getHolder().getPipeWorld().getEntitiesWithinAABB(Entity.class, aabb);
-
-            for (Entity entity : discoveredEntities) {
-                long leftOver = trySuckEntity(entity, openFace, microJoules, simulate);
-                if (leftOver < microJoules) {
-                    return leftOver;
-                }
-            }
-        }
-        return microJoules - MjAPI.MJ;
-    }
-
-    @Override
-    public <T> T getCapability(Capability<T> capability, EnumFacing facing) {
-        T cap = mjCaps.getCapability(capability, facing);
-        if (cap != null) {
-            return cap;
-        }
-        return super.getCapability(capability, facing);
+    @Override public long receivePower(long power,TransactionContext transaction){
+        try(var nested=transaction.openNested()){long left=scan(power,nested);nested.commit();return left;}
     }
 }

@@ -1,52 +1,25 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.builders.client.render;
 
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.BufferBuilder;
-
-import net.minecraftforge.client.model.animation.FastTESR;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
-import buildcraft.lib.client.render.laser.LaserBoxRenderer;
-
 import buildcraft.builders.tile.TileFiller;
-import buildcraft.core.client.BuildCraftLaserManager;
+import net.minecraft.client.render.RenderLayer;
+import net.minecraft.client.render.VertexConsumerProvider;
+import net.minecraft.client.render.WorldRenderer;
+import net.minecraft.client.render.block.entity.BlockEntityRenderer;
+import net.minecraft.client.render.block.entity.BlockEntityRendererFactory;
+import net.minecraft.client.util.math.MatrixStack;
 
-@SideOnly(Side.CLIENT)
-public class RenderFiller extends FastTESR<TileFiller> {
-
-    @Override
-    public void renderTileEntityFast(TileFiller tile, double x, double y, double z, float partialTicks,
-        int destroyStage, float partial, BufferBuilder bb) {
-        Minecraft.getMinecraft().mcProfiler.startSection("bc");
-        Minecraft.getMinecraft().mcProfiler.startSection("filler");
-
-        Minecraft.getMinecraft().mcProfiler.startSection("main");
-        if (tile.getBuilder() != null) {
-            RenderSnapshotBuilder.render(tile.getBuilder(), tile.getWorld(), tile.getPos(), x, y, z, partialTicks, bb);
-        }
-        Minecraft.getMinecraft().mcProfiler.endSection();
-
-        Minecraft.getMinecraft().mcProfiler.startSection("box");
-        if (tile.markerBox) {
-            bb.setTranslation(x - tile.getPos().getX(), y - tile.getPos().getY(), z - tile.getPos().getZ());
-            LaserBoxRenderer.renderLaserBoxDynamic(tile.box, BuildCraftLaserManager.STRIPES_WRITE, bb, true);
-            bb.setTranslation(0, 0, 0);
-        }
-        Minecraft.getMinecraft().mcProfiler.endSection();
-
-        Minecraft.getMinecraft().mcProfiler.endSection();
-        Minecraft.getMinecraft().mcProfiler.endSection();
+/** Remake by FelixMantra: native working volume, robot, beams and material previews. */
+public class RenderFiller implements BlockEntityRenderer<TileFiller> {
+    public RenderFiller(BlockEntityRendererFactory.Context context) { }
+    @Override public void render(TileFiller tile, float delta, MatrixStack matrices, VertexConsumerProvider vertices,
+        int light, int overlay) {
+        if (!tile.hasBox()) return;
+        if (tile.markerBox) buildcraft.lib.client.render.laser.LaserBoxRenderer.render(tile.box,
+            buildcraft.core.client.BuildCraftLaserManager.STRIPES_WRITE,true,matrices,vertices,
+            net.minecraft.util.math.Vec3d.of(tile.getPos()),overlay);
+        RenderSnapshotBuilder.render(tile,0,0,0,delta,matrices,vertices,light);
     }
-
-    @Override
-    public boolean isGlobalRenderer(TileFiller te) {
-        return true;
-    }
+    @Override public boolean rendersOutsideBoundingBox(TileFiller tile) { return true; }
+    @Override public int getRenderDistance() { return 256; }
 }

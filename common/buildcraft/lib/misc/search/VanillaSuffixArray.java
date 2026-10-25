@@ -3,7 +3,7 @@ package buildcraft.lib.misc.search;
 import java.util.List;
 
 import net.minecraft.client.util.SuffixArray;
-import net.minecraft.profiler.Profiler;
+import net.minecraft.util.profiler.Profiler;
 
 /** An implementation of {@link ISuffixArray} that delegates to a vanilla minecraft {@link SuffixArray}. */
 public final class VanillaSuffixArray<T> implements ISuffixArray<T> {
@@ -29,7 +29,7 @@ public final class VanillaSuffixArray<T> implements ISuffixArray<T> {
 
     @Override
     public SearchResult<T> search(String substring, int maxResults) {
-        List<T> list = vanillaSuffixArray.search(substring);
+        List<T> list = vanillaSuffixArray.findAll(substring);
         if (list.size() > maxResults) {
             int count = list.size();
             list.subList(maxResults, list.size()).clear();

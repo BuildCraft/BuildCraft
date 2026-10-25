@@ -2,6 +2,8 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
 
 package buildcraft.transport.pipe.flow;
@@ -12,29 +14,26 @@ import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.function.ToLongFunction;
+import java.util.Map;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.network.PacketBuffer;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.EnumFacing.AxisDirection;
-import net.minecraft.util.math.RayTraceResult;
-import net.minecraft.util.math.Vec3d;
+import net.fabricmc.api.EnvType;
 
-import net.minecraftforge.common.capabilities.Capability;
-import net.minecraftforge.energy.CapabilityEnergy;
-import net.minecraftforge.fml.relauncher.Side;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.network.PacketByteBuf;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Direction.AxisDirection;
+import net.minecraft.util.math.Vec3d;
 
 import buildcraft.api.core.EnumPipePart;
 import buildcraft.api.mj.IMjConnector;
-import buildcraft.api.mj.IMjPassiveProvider;
 import buildcraft.api.mj.IMjReceiver;
 import buildcraft.api.mj.MjAPI;
-import buildcraft.api.mj.MjToRfAutoConvertor;
 import buildcraft.api.tiles.IDebuggable;
 import buildcraft.api.transport.pipe.IFlowPower;
 import buildcraft.api.transport.pipe.IPipe;
@@ -48,9 +47,11 @@ import buildcraft.lib.misc.LocaleUtil;
 import buildcraft.lib.misc.MathUtil;
 import buildcraft.lib.misc.VecUtil;
 import buildcraft.lib.misc.data.AverageInt;
+import buildcraft.lib.net.PacketBufferBC;
+import buildcraft.lib.tile.TileBC_Neptune.NetSide;
 
 public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
-    private static final long DEFAULT_MAX_POWER = MjAPI.MJ * 10;
+    private static final long MAX_RATE = Long.MAX_VALUE / 32;
     public static final int NET_POWER_AMOUNTS = 2;
 
     public Vec3d clientDisplayFlowCentre = VecUtil.VEC_HALF;
@@ -62,41 +63,55 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
     private long powerResistance = -1;
     private boolean disabled = false;
 
-    private long currentWorldTime;
+    private long currentWorldTime = Long.MIN_VALUE, lastTick = Long.MIN_VALUE;
+    private long capacity;
 
     private boolean isReceiver = false;
-    private final EnumMap<EnumFacing, Section> sections;
+    private final EnumMap<Direction, Section> sections;
 
     public PipeFlowPower(IPipe pipe) {
         super(pipe);
-        sections = new EnumMap<>(EnumFacing.class);
-        for (EnumFacing face : EnumFacing.VALUES) {
+        sections = new EnumMap<>(Direction.class);
+        for (Direction face : Direction.values()) {
             sections.put(face, new Section(face));
         }
     }
 
-    public PipeFlowPower(IPipe pipe, NBTTagCompound nbt) {
+    public PipeFlowPower(IPipe pipe, NbtCompound nbt) {
         super(pipe, nbt);
         isReceiver = nbt.getBoolean("isReceiver");
-        sections = new EnumMap<>(EnumFacing.class);
-        for (EnumFacing face : EnumFacing.VALUES) {
-            sections.put(face, new Section(face));
+        sections = new EnumMap<>(Direction.class);
+        for (Direction face : Direction.values()) {
+            Section section = new Section(face);
+            sections.put(face, section);
+            long limit = MathUtil.clamp(PipeApi.getPowerTransferInfo(pipe.getDefinition()).transferPerTick, 1, MAX_RATE);
+            NbtCompound saved = nbt.getCompound(face.getName());
+            section.internalPower = MathUtil.clamp(saved.getLong("stored"), 0, limit);
+            section.internalNextPower = MathUtil.clamp(saved.getLong("incoming"), 0, limit - section.internalPower);
         }
     }
 
     @Override
-    public NBTTagCompound writeToNbt() {
-        NBTTagCompound nbt = super.writeToNbt();
-        nbt.setBoolean("isReceiver", isReceiver);
+    public NbtCompound writeToNbt() {
+        NbtCompound nbt = super.writeToNbt();
+        nbt.putBoolean("isReceiver", isReceiver);
+        nbt.putInt("power_format", 1);
+        for (Section section : sections.values()) {
+            NbtCompound saved = new NbtCompound();
+            saved.putLong("stored", section.internalPower);
+            saved.putLong("incoming", section.internalNextPower);
+            nbt.put(section.side.getName(), saved);
+        }
         return nbt;
     }
 
     @Override
-    public void writePayload(int id, PacketBuffer buffer, Side side) {
-        super.writePayload(id, buffer, side);
-        if (side == Side.SERVER) {
+    public void writePayload(int id, PacketByteBuf bufIn, EnvType side) {
+        super.writePayload(id, bufIn, side);
+        PacketBufferBC buffer = PacketBufferBC.asPacketBufferBc(bufIn);
+        if (side == EnvType.SERVER) {
             if (id == NET_POWER_AMOUNTS || id == NET_ID_FULL_STATE) {
-                for (EnumFacing face : EnumFacing.VALUES) {
+                for (Direction face : Direction.values()) {
                     Section s = sections.get(face);
                     buffer.writeInt(s.displayPower);
                     buffer.writeEnumValue(s.displayFlow);
@@ -106,34 +121,36 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
     }
 
     @Override
-    public void readPayload(int id, PacketBuffer buffer, Side side) throws IOException {
-        super.readPayload(id, buffer, side);
-        if (side == Side.CLIENT) {
+    public void readPayload(int id, PacketByteBuf bufIn, EnvType side) throws IOException {
+        super.readPayload(id, bufIn, side);
+        PacketBufferBC buffer = PacketBufferBC.asPacketBufferBc(bufIn);
+        if (side == EnvType.CLIENT) {
             if (id == NET_POWER_AMOUNTS || id == NET_ID_FULL_STATE) {
-                for (EnumFacing face : EnumFacing.VALUES) {
+                int[] amounts = new int[6]; EnumFlow[] flows = new EnumFlow[6];
+                for (int i = 0; i < 6; i++) {
+                    amounts[i] = buffer.readInt();
+                    int direction = buffer.readFixedBits(2);
+                    if (amounts[i] < 0 || amounts[i] > MjAPI.MJ || direction >= EnumFlow.values().length) throw new IOException("Invalid MJ pipe snapshot");
+                    flows[i] = EnumFlow.values()[direction];
+                }
+                for (Direction face : Direction.values()) {
                     Section s = sections.get(face);
-                    s.displayPower = buffer.readInt();
-                    s.displayFlow = buffer.readEnumValue(EnumFlow.class);
+                    s.displayPower = amounts[face.ordinal()]; s.displayFlow = flows[face.ordinal()];
                 }
             }
         }
     }
 
     @Override
-    public boolean canConnect(EnumFacing face, PipeFlow other) {
+    public boolean canConnect(Direction face, PipeFlow other) {
         return other instanceof PipeFlowPower;
     }
 
     @Override
-    public boolean canConnect(EnumFacing face, TileEntity oTile) {
-        if (isReceiver) {
-            IMjPassiveProvider provider = oTile.getCapability(MjAPI.CAP_PASSIVE_PROVIDER, face.getOpposite());
-            if (provider != null) {
-                return true;
-            }
-        }
-        IMjConnector receiver = oTile.getCapability(MjAPI.CAP_CONNECTOR, face.getOpposite());
-        return receiver != null && receiver.canConnect(sections.get(face));
+    public boolean canConnect(Direction face, BlockEntity oTile) {
+        if (maxPower == -1) reconfigure();
+        IMjConnector connector = neighbour(face);
+        return connector != null && connector.canConnect(sections.get(face));
     }
 
     @Override
@@ -146,12 +163,10 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
         configure.setPowerResistance(pti.resistancePerTick);
         pipe.getHolder().fireEvent(configure);
         isReceiver = configure.isReceiver();
-        maxPower = configure.getMaxPower();
+        maxPower = MathUtil.clamp(configure.getMaxPower(), 1, MAX_RATE);
+        capacity = MathUtil.clamp(pti.transferPerTick, 1, MAX_RATE);
         disabled = configure.isTransferDisabled();
-        if (maxPower <= 0) {
-            maxPower = DEFAULT_MAX_POWER;
-        }
-        powerLoss = MathUtil.clamp(configure.getPowerLoss(), -1, maxPower);
+        powerLoss = MathUtil.clamp(configure.getPowerLoss(), -1, capacity);
         powerResistance = MathUtil.clamp(configure.getPowerResistance(), -1, MjAPI.MJ);
 
         if (powerLoss < 0) {
@@ -159,55 +174,68 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
                 // 1% resistance
                 powerResistance = MjAPI.MJ / 100;
             }
-            powerLoss = maxPower * powerResistance / MjAPI.MJ;
+            powerLoss = multiplyDivide(capacity, powerResistance, MjAPI.MJ);
         } else if (powerResistance < 0) {
-            powerResistance = powerLoss * MjAPI.MJ / maxPower;
+            powerResistance = multiplyDivide(powerLoss, MjAPI.MJ, capacity);
         }
     }
 
     @Override
-    public long tryExtractPower(long maxExtracted, EnumFacing from) {
-        if (!isReceiver || disabled) {
-            return 0;
-        }
-        TileEntity tile = pipe.getConnectedTile(from);
-        if (tile == null) {
-            return 0;
-        }
-        IMjPassiveProvider receiver = tile.getCapability(MjAPI.CAP_PASSIVE_PROVIDER, from.getOpposite());
-        if (receiver == null) {
-            return 0;
-        }
+    public long tryExtractPower(long maxExtracted, Direction from) {
+        if (maxPower == -1) reconfigure();
+        if (maxExtracted <= 0 || from == null || !server() || !isReceiver || disabled || !open(from) || !pipe.isConnected(from)) return 0;
+        Section section = sections.get(from);
+        IMjConnector connector = neighbour(from);
+        if (!(connector instanceof buildcraft.api.mj.IMjPassiveProvider provider) || !provider.canConnect(section)) return 0;
+        long limit = Math.min(maxExtracted, section.room());
+        if (limit <= 0) return 0;
+        long offered = MathUtil.clamp(provider.extractPower(0, limit, true), 0, limit);
+        if (offered <= 0) return 0;
+        long extracted = MathUtil.clamp(provider.extractPower(0, offered, false), 0, offered);
+        section.receivePowerInternal(extracted);
+        return extracted;
+    }
 
-        // TODO!
-        return 0;
+    private static long multiplyDivide(long a, long b, long denominator) {
+        return BigInteger.valueOf(a).multiply(BigInteger.valueOf(b)).divide(BigInteger.valueOf(denominator)).longValueExact();
+    }
+    private boolean live() {
+        var holder = pipe.getHolder(); var world = holder.getPipeWorld();
+        return world != null && !holder.getPipeTile().isRemoved() && world.isChunkLoaded(holder.getPipePos())
+            && world.getBlockEntity(holder.getPipePos()) == holder.getPipeTile() && holder.getPipe() == pipe;
+    }
+    private boolean server() { return live() && !pipe.getHolder().getPipeWorld().isClient; }
+    private boolean open(Direction side) {
+        var plug = pipe.getHolder().getPluggable(side);
+        return plug == null || !plug.isBlocking();
+    }
+    private IMjConnector neighbour(Direction side) {
+        var world = pipe.getHolder().getPipeWorld(); var pos = pipe.getHolder().getPipePos().offset(side);
+        return world != null && world.isChunkLoaded(pos) ? MjAPI.CONNECTOR.find(world, pos, side.getOpposite()) : null;
+    }
+    public long getStoredPower() {
+        long total = 0; for (Section s : sections.values()) total += s.internalPower + s.internalNextPower;
+        return total;
     }
 
     @Override
-    public boolean onFlowActivate(EntityPlayer player, RayTraceResult trace, float hitX, float hitY, float hitZ,
+    public boolean onFlowActivate(PlayerEntity player, HitResult trace, float hitX, float hitY, float hitZ,
         EnumPipePart part) {
         return super.onFlowActivate(player, trace, hitX, hitY, hitZ, part);
     }
 
-    public Section getSection(EnumFacing side) {
+    public Section getSection(Direction side) {
         return sections.get(side);
     }
 
     @Override
-    public <T> T getCapability(@Nonnull Capability<T> capability, EnumFacing facing) {
-        if (facing == null) {
-            return null;
-        } else if (capability == MjAPI.CAP_RECEIVER) {
-            return isReceiver ? MjAPI.CAP_RECEIVER.cast(sections.get(facing)) : null;
-        } else if (capability == MjAPI.CAP_CONNECTOR) {
-            return MjAPI.CAP_CONNECTOR.cast(sections.get(facing));
-        } else {
-            return null;
-        }
+    public IMjConnector getMjConnector(Direction facing) {
+        if (maxPower == -1) reconfigure();
+        return sections.get(facing);
     }
 
     @Override
-    public void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
+    public void getDebugInfo(List<String> left, List<String> right, Direction side) {
         left.add("maxPower = " + LocaleUtil.localizeMj(maxPower));
         left.add("isReceiver = " + isReceiver);
         left.add(
@@ -222,7 +250,7 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
 
     private String arrayToString(ToLongFunction<Section> getter) {
         long[] arr = new long[6];
-        for (EnumFacing face : EnumFacing.VALUES) {
+        for (Direction face : Direction.values()) {
             arr[face.ordinal()] = getter.applyAsLong(sections.get(face)) / MjAPI.MJ;
         }
         return Arrays.toString(arr);
@@ -233,12 +261,13 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
         if (maxPower == -1) {
             reconfigure();
         }
-        if (pipe.getHolder().getPipeWorld().isRemote) {
+        if (pipe.getHolder().getPipeWorld() == null) return;
+        if (pipe.getHolder().getPipeWorld().isClient) {
             clientDisplayFlowCentreLast = clientDisplayFlowCentre;
-            for (EnumFacing face : EnumFacing.VALUES) {
+            for (Direction face : Direction.values()) {
                 Section s = sections.get(face);
                 s.clientDisplayFlowLast = s.clientDisplayFlow;
-                double diff = s.displayFlow.value * 2.4 * face.getAxisDirection().getOffset();
+                double diff = s.displayFlow.value * 2.4 * face.getDirection().offset();
                 s.clientDisplayFlow += 16 + diff;
                 s.clientDisplayFlow %= 16;
 
@@ -250,50 +279,64 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
             return;
         }
 
+        if (!server() || lastTick == pipe.getHolder().getPipeWorld().getTime()) return;
+        lastTick = pipe.getHolder().getPipeWorld().getTime();
+        long storedBefore = getStoredPower();
+
         EnumFlow[] lastFlows = new EnumFlow[6];
         int[] lastDisplayPower = new int[6];
 
-        for (EnumFacing face : EnumFacing.VALUES) {
+        for (Direction face : Direction.values()) {
             Section s = sections.get(face);
             int i = face.ordinal();
             lastFlows[i] = s.displayFlow;
             lastDisplayPower[i] = s.displayPower;
+            s.displayFlow = EnumFlow.STATIONARY;
         }
 
         step();
 
-        init();
+        if (!disabled) for (Section s : sections.values()) {
+            long loss = switch (buildcraft.transport.BCTransportConfig.lossMode) {
+                case LOSSLESS -> 0;
+                case ABSOLUTE -> powerLoss;
+                case PERCENTAGE -> multiplyDivide(s.internalPower, powerResistance, MjAPI.MJ);
+            };
+            s.internalPower -= Math.min(s.internalPower, loss);
+        }
 
-        for (EnumFacing face : EnumFacing.VALUES) {
+        for (Direction face : Direction.values()) {
             Section s = sections.get(face);
-            if (s.internalPower > 0) {
+            if (!disabled && s.internalPower > 0) {
                 long totalPowerQuery = 0;
-                for (EnumFacing face2 : EnumFacing.VALUES) {
-                    if (face != face2) {
+                for (Direction face2 : Direction.values()) {
+                    if (face != face2 && pipe.isConnected(face2)) {
                         totalPowerQuery += sections.get(face2).powerQuery;
                     }
                 }
 
                 boolean returnPower = false;
-                if (totalPowerQuery <= 0 && s.powerQuery > 0) {
+                if (totalPowerQuery <= 0 && s.powerQuery > 0 && pipe.isConnected(face)) {
                     totalPowerQuery = s.powerQuery;
                     returnPower = true;
                 }
 
                 if (totalPowerQuery > 0) {
                     long unusedPowerQuery = totalPowerQuery;
-                    for (EnumFacing face2 : EnumFacing.VALUES) {
+                    for (Direction face2 : Direction.values()) {
                         if (face == face2 && !returnPower) {
                             continue;
                         }
                         Section s2 = sections.get(face2);
-                        if (s2.powerQuery > 0) {
+                        if (s2.powerQuery > 0 && pipe.isConnected(face2)) {
                             long watts = Math.min(
                                 BigInteger.valueOf(s.internalPower).multiply(BigInteger.valueOf(s2.powerQuery)).divide(
                                     BigInteger.valueOf(unusedPowerQuery)
                                 ).longValue(), s.internalPower
                             );
                             unusedPowerQuery -= s2.powerQuery;
+                            watts = Math.min(watts, Math.max(0, maxPower - s2.sent));
+                            if (watts <= 0) continue;
                             IPipe neighbour = pipe.getConnectedPipe(face2);
                             long leftover = watts;
                             if (
@@ -305,18 +348,18 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
                             } else {
                                 IMjReceiver receiver = getReceiver(face2);
                                 if (receiver != null && receiver.canReceive()) {
-                                    leftover = receiver.receivePower(watts, false);
+                                    leftover = MathUtil.clamp(receiver.receivePower(watts, false), 0, watts);
                                 }
                             }
                             long used = watts - leftover;
                             s.internalPower -= used;
+                            s2.sent += used;
                             s2.debugPowerOutput += used;
 
-                            s.powerAverage.push((int) used);
-                            s2.powerAverage.push((int) used);
+                            s.powerAverage.push(used);
+                            s2.powerAverage.push(used);
 
-                            s.displayFlow = EnumFlow.OUT;
-                            s2.displayFlow = EnumFlow.IN;
+                            if (used > 0) { s.displayFlow = EnumFlow.OUT; s2.displayFlow = EnumFlow.IN; }
                         }
                     }
                 }
@@ -325,14 +368,14 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
         // Render compute goes here
         for (Section s : sections.values()) {
             s.powerAverage.tick();
-            double value = s.powerAverage.getAverage() / maxPower;
+            double value = Math.min(1, s.powerAverage.getAverage() / maxPower);
             value = Math.sqrt(value);
             s.displayPower = (int) (value * MjAPI.MJ);
         }
 
         // Compute the tiles requesting power that are not power pipes
-        for (EnumFacing face : EnumFacing.VALUES) {
-            if (pipe.getConnectedType(face) != ConnectedType.TILE) {
+        for (Direction face : Direction.values()) {
+            if (disabled || pipe.getConnectedType(face) != ConnectedType.TILE) {
                 continue;
             }
             IMjReceiver recv = getReceiver(face);
@@ -346,29 +389,29 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
 
         // Sum the amount of power requested on each side
         long[] transferQuery = new long[6];
-        for (EnumFacing face : EnumFacing.VALUES) {
+        for (Direction face : Direction.values()) {
             if (!pipe.isConnected(face)) {
                 continue;
             }
             long query = 0;
-            for (EnumFacing face2 : EnumFacing.VALUES) {
-                if (face != face2) {
+            for (Direction face2 : Direction.values()) {
+                if (face != face2 && pipe.isConnected(face2)) {
                     query += sections.get(face2).powerQuery;
                 }
             }
-            transferQuery[face.ordinal()] = query;
+            transferQuery[face.ordinal()] = Math.min(Math.min(maxPower, query), sections.get(face).room());
         }
 
         // Transfer requested power to neighbouring pipes
-        for (EnumFacing face : EnumFacing.VALUES) {
+        for (Direction face : Direction.values()) {
             if (disabled) {
                 continue;
             }
             if (transferQuery[face.ordinal()] <= 0 || !pipe.isConnected(face)) {
                 continue;
             }
-            IPipe oPipe = pipe.getHolder().getNeighbourPipe(face);
-            if (oPipe == null || !(oPipe.getFlow() instanceof PipeFlowPower)) {
+            IPipe oPipe = pipe.getConnectedPipe(face);
+            if (oPipe == null || !oPipe.isConnected(face.getOpposite()) || !(oPipe.getFlow() instanceof PipeFlowPower)) {
                 continue;
             }
             PipeFlowPower oFlow = (PipeFlowPower) oPipe.getFlow();
@@ -376,7 +419,7 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
         }
         // Networking
         boolean didChange = false;
-        for (EnumFacing face : EnumFacing.VALUES) {
+        for (Direction face : Direction.values()) {
             Section s = sections.get(face);
             int i = face.ordinal();
             if (lastFlows[i] != s.displayFlow || lastDisplayPower[i] != s.displayPower) {
@@ -389,65 +432,53 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
         if (didChange) {
             sendPayload(NET_POWER_AMOUNTS);
         }
+        if (storedBefore != getStoredPower()) pipe.getHolder().getPipeTile().markDirty();
 
     }
 
-    private IMjReceiver getReceiver(EnumFacing side) {
-        IMjReceiver receiver = pipe.getHolder().getCapabilityFromPipe(side, MjAPI.CAP_RECEIVER);
-        if (receiver == null && MjAPI.isRfAutoConversionEnabled()) {
-            receiver = MjToRfAutoConvertor
-                .createReceiver(pipe.getHolder().getCapabilityFromPipe(side, CapabilityEnergy.ENERGY));
-        }
-        return receiver;
+    private IMjReceiver getReceiver(Direction side) {
+        return MjAPI.getReceiver(sections.get(side), pipe.getHolder().getMjConnectorFromPipe(side));
     }
 
     private void step() {
-        long now = pipe.getHolder().getPipeWorld().getTotalWorldTime();
+        long now = pipe.getHolder().getPipeWorld().getTime();
         if (currentWorldTime != now) {
             currentWorldTime = now;
             sections.values().forEach(Section::step);
         }
     }
 
-    private void init() {
-        // TODO: use this for initialising the tile cache
-    }
-
-    private void requestPower(EnumFacing from, long amount) {
+    private void requestPower(Direction from, long amount) {
+        if (maxPower == -1) reconfigure();
+        if (disabled || !server() || !open(from) || !pipe.isConnected(from) || amount <= 0) return;
         step();
 
         Section s = sections.get(from);
         if (pipe.getBehaviour() instanceof IPipeTransportPowerHook) {
-            s.nextPowerQuery += ((IPipeTransportPowerHook) pipe.getBehaviour()).requestPower(from, amount);
-        } else {
-            s.nextPowerQuery += amount;
+            amount = ((IPipeTransportPowerHook) pipe.getBehaviour()).requestPower(from, amount);
         }
-        s.nextPowerQuery = Math.min(s.nextPowerQuery, maxPower);
+        s.nextPowerQuery += MathUtil.clamp(amount, 0, maxPower - s.nextPowerQuery);
     }
 
-    public long getPowerRequested(@Nullable EnumFacing side) {
+    public long getPowerRequested(@Nullable Direction side) {
+        if (maxPower == -1) reconfigure();
+        if (disabled) return 0;
         long req = 0;
-        for (EnumFacing face : EnumFacing.VALUES) {
-            if (side == null || face != side) {
+        for (Direction face : Direction.values()) {
+            if ((side == null || face != side) && pipe.isConnected(face)) {
                 req += sections.get(face).powerQuery;
             }
         }
-        return req;
+        return Math.min(req, maxPower);
     }
 
     public double getMaxTransferForRender(float partialTicks) {
-        if (true) return maxPower / (double) MjAPI.MJ;
-        double max = 0;
-        for (Section s : sections.values()) {
-            double value = s.displayPower / (double) MjAPI.MJ;
-            // value = MathUtil.interp(partialTicks, value, value);
-            max = Math.max(max, value);
-        }
-        return max;
+        if (maxPower == -1) reconfigure();
+        return maxPower / (double) MjAPI.MJ;
     }
 
     public class Section implements IMjReceiver {
-        public final EnumFacing side;
+        public final Direction side;
 
         public final AverageInt clientDisplayAverage = new AverageInt(10);
         public double clientDisplayFlow, clientDisplayFlowLast;
@@ -457,17 +488,24 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
         public EnumFlow displayFlow = EnumFlow.STATIONARY;
         public long nextPowerQuery;
         public long internalNextPower;
-        public final AverageInt powerAverage = new AverageInt(1);
+        public final buildcraft.lib.misc.data.AverageLong powerAverage = new buildcraft.lib.misc.data.AverageLong(1);
 
         long powerQuery;
         long internalPower;
+        private long received, sent;
+
+        private long room() {
+            if (maxPower == -1) reconfigure();
+            long used = currentWorldTime == pipe.getHolder().getPipeWorld().getTime() ? received : 0;
+            return Math.max(0, Math.min(capacity - internalPower - internalNextPower, maxPower - used));
+        }
 
         /** Debugging fields */
         long debugPowerInput, debugPowerOutput, debugPowerOffered;
 
-        public Section(EnumFacing side) {
+        public Section(Direction side) {
             this.side = side;
-            clientDisplayFlow = (side.getAxisDirection() == AxisDirection.POSITIVE ? 7 : 1) / 8.0;
+            clientDisplayFlow = (side.getDirection() == AxisDirection.POSITIVE ? 7 : 1) / 8.0;
         }
 
         void step() {
@@ -476,6 +514,7 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
 
             internalPower += internalNextPower;
             internalNextPower = 0;
+            received = sent = 0;
         }
 
         @Override
@@ -485,33 +524,39 @@ public class PipeFlowPower extends PipeFlow implements IFlowPower, IDebuggable {
 
         @Override
         public long getPowerRequested() {
-            return PipeFlowPower.this.getPowerRequested(side);
+            return canReceive() ? Math.min(room(), PipeFlowPower.this.getPowerRequested(side)) : 0;
         }
 
         long receivePowerInternal(long sent) {
-            if (sent > 0) {
+            if (maxPower == -1) reconfigure();
+            if (sent > 0 && !disabled && server() && open(side)) {
+                long accepted = Math.min(sent, room());
+                if (accepted <= 0) return sent;
                 PipeFlowPower.this.step();
-                debugPowerOffered += sent;
-                internalNextPower += sent;
-                return 0;
+                debugPowerOffered += accepted;
+                internalNextPower += accepted;
+                received += accepted;
+                pipe.getHolder().getPipeTile().markDirty();
+                return sent - accepted;
             }
             return sent;
         }
 
         @Override
         public long receivePower(long microJoules, boolean simulate) {
-            if (isReceiver) {
+            if (microJoules > 0 && canReceive() && server()) {
                 if (!simulate) {
                     return this.receivePowerInternal(microJoules);
                 }
-                return 0;
+                return microJoules - Math.min(microJoules, room());
             }
             return microJoules;
         }
 
         @Override
         public boolean canReceive() {
-            return isReceiver;
+            if (maxPower == -1) reconfigure();
+            return isReceiver && !disabled && live() && open(side);
         }
     }
 

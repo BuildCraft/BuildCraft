@@ -1,80 +1,56 @@
 /*
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
  */
-
 package buildcraft.lib.net;
 
-import java.io.IOException;
-
-import io.netty.buffer.ByteBuf;
-
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.network.PacketBuffer;
-import net.minecraft.tileentity.TileEntity;
+import net.fabricmc.fabric.api.networking.v1.FabricPacket;
+import net.fabricmc.fabric.api.networking.v1.PacketType;
+import net.minecraft.network.PacketByteBuf;
+import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
 
-import net.minecraftforge.fml.common.network.simpleimpl.IMessage;
-import net.minecraftforge.fml.common.network.simpleimpl.IMessageHandler;
+/** Block position followed by the original unsigned-medium-length binary tile payload. */
+public final class MessageUpdateTile implements FabricPacket {
+    public static final int HEADER_SIZE = Long.BYTES + 3;
+    public static final int MAX_PAYLOAD = 1_048_576 - HEADER_SIZE;
+    public static final PacketType<MessageUpdateTile> TYPE = PacketType.create(
+        new Identifier("buildcraft", "update_tile_bc_v2"), MessageUpdateTile::read);
 
-import buildcraft.api.core.BCLog;
+    private final BlockPos pos;
+    private final PacketPayload payload;
 
-import buildcraft.lib.BCLibProxy;
-import buildcraft.lib.misc.MessageUtil;
-
-public class MessageUpdateTile implements IMessage {
-    private BlockPos pos;
-    private PacketBufferBC payload;
-
-    @SuppressWarnings("unused")
-    public MessageUpdateTile() {}
-
+    /** Copies readable bytes; the caller retains ownership of the source buffer. */
     public MessageUpdateTile(BlockPos pos, PacketBufferBC payload) {
-        this.pos = pos;
+        this(pos, PacketPayload.copyOf(payload, MAX_PAYLOAD));
+    }
+
+    private MessageUpdateTile(BlockPos pos, PacketPayload payload) {
+        this.pos = pos.toImmutable();
         this.payload = payload;
-        if (getPayloadSize() > 1 << 24) {
-            throw new IllegalStateException("Can't write out " + getPayloadSize() + "bytes!");
-        }
     }
 
-    public int getPayloadSize() {
-        return payload == null ? 0 : payload.readableBytes();
-    }
+    public BlockPos getPos() { return pos; }
+    /** The caller must release this independent read-only view. */
+    public PacketBufferBC getPayload() { return payload.open(); }
+    public int getPayloadSize() { return payload.size(); }
 
-    @Override
-    public void fromBytes(ByteBuf buf) {
-        this.pos = MessageUtil.readBlockPos(new PacketBuffer(buf));
-        int size = buf.readUnsignedMedium();
-        payload = new PacketBufferBC(buf.readBytes(size));
+    public static MessageUpdateTile read(PacketByteBuf buffer) {
+        BlockPos pos = buffer.readBlockPos();
+        return new MessageUpdateTile(pos, PacketPayload.read(buffer, buffer.readUnsignedMedium(), MAX_PAYLOAD));
     }
 
     @Override
-    public void toBytes(ByteBuf buf) {
-        MessageUtil.writeBlockPos(new PacketBuffer(buf), pos);
-        int length = payload.readableBytes();
-        buf.writeMedium(length);
-        buf.writeBytes(payload, 0, length);
+    public void write(PacketByteBuf buffer) {
+        buffer.writeBlockPos(pos);
+        buffer.writeMedium(payload.size());
+        payload.write(buffer);
     }
 
-    public static final IMessageHandler<MessageUpdateTile, IMessage> HANDLER = (message, ctx) -> {
-        try {
-            EntityPlayer player = BCLibProxy.getProxy().getPlayerForContext(ctx);
-            if (player == null || player.world == null) {
-                return null;
-            }
-            TileEntity tile = player.world.getTileEntity(message.pos);
-            if (tile instanceof IPayloadReceiver) {
-                return ((IPayloadReceiver) tile).receivePayload(ctx, message.payload);
-            } else {
-                BCLog.logger.warn("Dropped message for player " + player.getName() + " for tile at " + message.pos
-                    + " (found " + tile + ")");
-            }
-            return null;
-        } catch (IOException io) {
-            throw new RuntimeException(io);
-        } finally {
-            message.payload.release();
-        }
-    };
+    @Override
+    public PacketType<?> getType() { return TYPE; }
+
+    public static MessageUpdateTile of(BlockPos pos, IPayloadWriter writer) {
+        return new MessageUpdateTile(pos, PacketPayload.create(writer, MAX_PAYLOAD));
+    }
 }

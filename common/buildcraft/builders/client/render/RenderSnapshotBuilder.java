@@ -3,113 +3,58 @@
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
  */
-
 package buildcraft.builders.client.render;
 
-import java.util.Collections;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
 
-import javax.vecmath.Point3f;
+import net.minecraft.client.render.VertexConsumerProvider;
+import net.minecraft.client.util.math.MatrixStack;
 
-import net.minecraft.client.renderer.BufferBuilder;
-import net.minecraft.item.ItemStack;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Vec3d;
-import net.minecraft.world.World;
-
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
-import buildcraft.lib.client.model.ModelUtil;
-import buildcraft.lib.client.render.ItemRenderUtil;
-import buildcraft.lib.client.render.laser.LaserData_BC8;
-import buildcraft.lib.client.render.laser.LaserRenderer_BC8;
-import buildcraft.lib.misc.MathUtil;
-import buildcraft.lib.misc.VecUtil;
-
-import buildcraft.builders.BCBuildersSprites;
 import buildcraft.builders.snapshot.ITileForSnapshotBuilder;
-import buildcraft.builders.snapshot.SnapshotBuilder;
+import buildcraft.builders.BCBuildersSprites;
 import buildcraft.core.client.BuildCraftLaserManager;
+import buildcraft.lib.client.model.ModelUtil;
+import buildcraft.lib.client.render.laser.*;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.render.*;
+import net.minecraft.client.render.model.json.ModelTransformationMode;
+import net.minecraft.util.math.*;
+import org.joml.Vector3f;
 
-@SideOnly(Side.CLIENT)
+@Environment(EnvType.CLIENT)
 public class RenderSnapshotBuilder {
-    public static <T extends ITileForSnapshotBuilder> void render(
-            SnapshotBuilder<T> snapshotBuilder,
-            World world,
-            BlockPos tilePos,
-            double x,
-            double y,
-            double z,
-            float partialTicks,
-            BufferBuilder bb
-    ) {
-        for (SnapshotBuilder<T>.PlaceTask placeTask : snapshotBuilder.clientPlaceTasks) {
-            Vec3d prevPos = snapshotBuilder.prevClientPlaceTasks.stream()
-                .filter(renderTaskLocal -> renderTaskLocal.pos.equals(placeTask.pos))
-                .map(snapshotBuilder::getPlaceTaskItemPos)
-                .findFirst()
-                .orElse(snapshotBuilder.getPlaceTaskItemPos(snapshotBuilder.new PlaceTask(tilePos, Collections.emptyList(), 0L)));
-            Vec3d pos = prevPos.add(snapshotBuilder.getPlaceTaskItemPos(placeTask).subtract(prevPos).scale(partialTicks));
-            for (ItemStack item : placeTask.items) {
-                ItemRenderUtil.renderItemStack(
-                    x - tilePos.getX() + pos.x,
-                    y - tilePos.getY() + pos.y,
-                    z - tilePos.getZ() + pos.z,
-                    item,
-                    world.getCombinedLight(new BlockPos(pos), 0),
-                    EnumFacing.SOUTH,
-                    bb
-                );
-            }
-            ItemRenderUtil.endItemBatch();
+
+    public static <T extends ITileForSnapshotBuilder> void render(T tile, double x, double y, double z,
+            float partialTicks, MatrixStack matrices, VertexConsumerProvider vcp, int light) {
+        if (tile.getBuilder()==null) return;
+        var work = tile.getBuilder().clientWork();
+        if (work.isEmpty()) return;
+        Vec3d origin = Vec3d.of(tile.getBuilderPos());
+        Vec3d robot = Vec3d.ofCenter(work.get(0).pos()).add(0, 1.25, 0);
+        var sprite = BCBuildersSprites.ROBOT.getSprite();
+        matrices.push();
+        matrices.translate(robot.x-origin.x, robot.y-origin.y, robot.z-origin.z);
+        var consumer = vcp.getBuffer(RenderLayer.getEntityCutout(net.minecraft.client.texture.SpriteAtlasTexture.BLOCK_ATLAS_TEXTURE));
+        for (var face : Direction.values()) {
+            float u = face.ordinal()/8f;
+            ModelUtil.createFace(face, new Vector3f(), new Vector3f(.25f), new ModelUtil.UvFaceData(u,0,u+.125f,.125f))
+                .texFromSprite(sprite).render(consumer,matrices.peek(),light,OverlayTexture.DEFAULT_UV);
         }
-
-        Vec3d robotPos = snapshotBuilder.robotPos;
-        if (robotPos != null) {
-            if (snapshotBuilder.prevRobotPos != null) {
-                robotPos = snapshotBuilder.prevRobotPos.add(robotPos.subtract(snapshotBuilder.prevRobotPos).scale(partialTicks));
-            }
-
-            bb.setTranslation(x - tilePos.getX(), y - tilePos.getY(), z - tilePos.getZ());
-
-            int i = 0;
-            for (EnumFacing face : EnumFacing.VALUES) {
-                ModelUtil.createFace(
-                    face,
-                    new Point3f((float) robotPos.x, (float) robotPos.y, (float) robotPos.z),
-                    new Point3f(4 / 16F, 4 / 16F, 4 / 16F),
-                    new ModelUtil.UvFaceData(
-                        BCBuildersSprites.ROBOT.getInterpU((i * 8) / 64D),
-                        BCBuildersSprites.ROBOT.getInterpV(0 / 64D),
-                        BCBuildersSprites.ROBOT.getInterpU(((i + 1) * 8) / 64D),
-                        BCBuildersSprites.ROBOT.getInterpV(8 / 64D)
-                    )
-                )
-                    .lighti(world.getCombinedLight(new BlockPos(robotPos), 0))
-                    .render(bb);
-                i++;
-            }
-
-            for (SnapshotBuilder.BreakTask breakTask : snapshotBuilder.clientBreakTasks) {
-                LaserRenderer_BC8.renderLaserDynamic(
-                    new LaserData_BC8(
-                        BuildCraftLaserManager.POWERS[(int) Math.round(
-                            MathUtil.clamp(
-                                breakTask.power * 1D / breakTask.getTarget(),
-                                0D,
-                                1D
-                            ) * (BuildCraftLaserManager.POWERS.length - 1)
-                        )],
-                        robotPos.subtract(new Vec3d(0, 0.27, 0)),
-                        new Vec3d(breakTask.pos).add(VecUtil.VEC_HALF),
-                        1 / 16D
-                    ),
-                    bb
-                );
+        matrices.pop();
+        for (var task : work) {
+            Vec3d target = Vec3d.ofCenter(task.pos());
+            if (task.breaking()) {
+                var type = BuildCraftLaserManager.POWERS[Math.min(3,(int)(task.progress()*4))];
+                LaserRenderer_BC8.render(new LaserData_BC8(type,robot.add(0,-.27,0),target,1/16.0,true,true,0),
+                    matrices,vcp,origin,OverlayTexture.DEFAULT_UV);
+            } else if (!task.item().isEmpty()) {
+                Vec3d item = Vec3d.ofCenter(tile.getBuilderPos()).add(0,.6,0).lerp(target,task.progress());
+                matrices.push(); matrices.translate(item.x-origin.x,item.y-origin.y,item.z-origin.z);
+                MinecraftClient.getInstance().getItemRenderer().renderItem(task.item(),ModelTransformationMode.GROUND,
+                    light,OverlayTexture.DEFAULT_UV,matrices,vcp,tile.getWorldBC(),0);
+                matrices.pop();
             }
         }
-
-        bb.setTranslation(0, 0, 0);
     }
 }

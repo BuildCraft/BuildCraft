@@ -9,14 +9,13 @@ import java.util.Set;
 
 import javax.annotation.Nullable;
 
-import net.minecraft.util.text.TextFormatting;
+import net.minecraft.util.Formatting;
 
 import buildcraft.lib.client.guide.GuiGuide;
 import buildcraft.lib.client.guide.PageLine;
 import buildcraft.lib.client.guide.parts.GuideChapterWithin;
 import buildcraft.lib.client.guide.parts.GuidePart;
 import buildcraft.lib.client.guide.parts.GuideText;
-import buildcraft.lib.misc.StringUtilBC;
 
 public class ContentsNode implements IContentsNode {
 
@@ -40,9 +39,9 @@ public class ContentsNode implements IContentsNode {
     @Override
     public GuidePart createGuidePart(GuiGuide gui) {
         if (indent == 0) {
-            return new GuideChapterWithin(gui, TextFormatting.UNDERLINE + title);
+            return new GuideChapterWithin(gui, Formatting.UNDERLINE + title);
         } else {
-            return new GuideText(gui, new PageLine(indent + 1, TextFormatting.UNDERLINE + title, false));
+            return new GuideText(gui, new PageLine(indent + 1, Formatting.UNDERLINE + title, false));
         }
     }
 
@@ -74,7 +73,7 @@ public class ContentsNode implements IContentsNode {
         }
         needsSorting = false;
         sortedNodes = nodes.values().toArray(new IContentsNode[0]);
-        Arrays.sort(sortedNodes, StringUtilBC.compareBasicReadable(IContentsNode::getSearchName));
+        Arrays.sort(sortedNodes, java.util.Comparator.comparing(IContentsNode::getSearchName, String.CASE_INSENSITIVE_ORDER));
         for (IContentsNode node : sortedNodes) {
             node.sort();
         }

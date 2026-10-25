@@ -12,8 +12,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonSyntaxException;
 
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.JsonUtils;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.JsonHelper;
 import net.minecraft.util.math.MathHelper;
 
 import buildcraft.lib.client.model.MutableQuad;
@@ -40,19 +40,19 @@ public abstract class JsonModelRule {
             throw new JsonSyntaxException("Expected an object, got " + json);
         }
         JsonObject obj = json.getAsJsonObject();
-        String when = JsonUtils.getString(obj, "when");
+        String when = JsonHelper.getString(obj, "when");
         INodeBoolean nodeWhen = JsonVariableModelPart.convertStringToBooleanNode(when, fnCtx);
 
-        String type = JsonUtils.getString(obj, "type");
+        String type = JsonHelper.getString(obj, "type");
         if (type.startsWith("builtin:")) {
             String builtin = type.substring("builtin:".length());
             if ("rotate_facing".equals(builtin)) {
                 fnCtx = new FunctionContext(fnCtx, ExpressionCompat.ENUM_FACING);
-                String from = JsonUtils.getString(obj, "from");
-                INodeObject<EnumFacing> nodeFrom = JsonVariableModelPart.convertStringToObjectNode(from, fnCtx, EnumFacing.class);
+                String from = JsonHelper.getString(obj, "from");
+                INodeObject<Direction> nodeFrom = JsonVariableModelPart.convertStringToObjectNode(from, fnCtx, Direction.class);
 
-                String to = JsonUtils.getString(obj, "to");
-                INodeObject<EnumFacing> nodeTo = JsonVariableModelPart.convertStringToObjectNode(to, fnCtx, EnumFacing.class);
+                String to = JsonHelper.getString(obj, "to");
+                INodeObject<Direction> nodeTo = JsonVariableModelPart.convertStringToObjectNode(to, fnCtx, Direction.class);
 
                 INodeDouble[] origin;
                 if (obj.has("origin")) {
@@ -95,10 +95,10 @@ public abstract class JsonModelRule {
         private static final NodeConstantDouble CONST_ORIGIN = new NodeConstantDouble(8);
         public static final INodeDouble[] DEFAULT_ORIGIN = { CONST_ORIGIN, CONST_ORIGIN, CONST_ORIGIN };
 
-        public final INodeObject<EnumFacing> from, to;
+        public final INodeObject<Direction> from, to;
         public final INodeDouble[] origin;
 
-        public RuleRotateFacing(INodeBoolean when, INodeObject<EnumFacing> from, INodeObject<EnumFacing> to,
+        public RuleRotateFacing(INodeBoolean when, INodeObject<Direction> from, INodeObject<Direction> to,
             INodeDouble[] origin) {
             super(when);
             this.from = from;
@@ -108,8 +108,8 @@ public abstract class JsonModelRule {
 
         @Override
         public void apply(List<MutableQuad> quads) {
-            EnumFacing faceFrom = from.evaluate();
-            EnumFacing faceTo = to.evaluate();
+            Direction faceFrom = from.evaluate();
+            Direction faceTo = to.evaluate();
             if (faceFrom == faceTo) {
                 // don't bother rotating: there is nothing to rotate!
                 return;
@@ -124,7 +124,7 @@ public abstract class JsonModelRule {
     }
 
     public static class RuleRotate extends JsonModelRule {
-        private static final NodeConstantDouble CONST_ORIGIN = new NodeConstantDouble(0.5);
+        private static final NodeConstantDouble CONST_ORIGIN = new NodeConstantDouble(8);
         public static final INodeDouble[] DEFAULT_ORIGIN = { CONST_ORIGIN, CONST_ORIGIN, CONST_ORIGIN };
 
         public final INodeDouble[] origin, angle;
@@ -168,7 +168,7 @@ public abstract class JsonModelRule {
     }
 
     public static class RuleScale extends JsonModelRule {
-        private static final NodeConstantDouble CONST_ORIGIN = new NodeConstantDouble(0.5);
+        private static final NodeConstantDouble CONST_ORIGIN = new NodeConstantDouble(8);
         public static final INodeDouble[] DEFAULT_ORIGIN = { CONST_ORIGIN, CONST_ORIGIN, CONST_ORIGIN };
 
         public final INodeDouble[] origin, scale;

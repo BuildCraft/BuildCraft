@@ -9,25 +9,28 @@ package buildcraft.lib.engine;
 import java.util.EnumMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.function.Supplier;
+import java.util.List;
 
 import javax.annotation.Nonnull;
 
 import net.minecraft.block.Block;
-import net.minecraft.block.material.Material;
-import net.minecraft.block.properties.IProperty;
+import buildcraft.lib.compat.MaterialBC;
+import net.minecraft.block.AbstractBlock;
+import net.minecraft.state.property.Property;
 import net.minecraft.block.state.BlockFaceShape;
-import net.minecraft.block.state.BlockStateContainer;
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.creativetab.CreativeTabs;
+import net.minecraft.state.StateManager;
+import net.minecraft.block.BlockState;
+import net.minecraft.item.ItemGroup;
 import net.minecraft.item.ItemStack;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumActionResult;
-import net.minecraft.util.EnumBlockRenderType;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.NonNullList;
+import net.minecraft.item.ItemPlacementContext;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.util.ActionResult;
+import net.minecraft.block.BlockRenderType;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.collection.DefaultedList;
 import net.minecraft.util.math.BlockPos;
-import net.minecraft.world.IBlockAccess;
+import net.minecraft.world.BlockView;
 import net.minecraft.world.World;
 
 import buildcraft.api.blocks.ICustomRotationHandler;
@@ -39,32 +42,46 @@ import buildcraft.lib.tile.TileBC_Neptune;
 
 public abstract class BlockEngineBase_BC8<E extends Enum<E> & IEngineType> extends BlockBCTile_Neptune
     implements ICustomRotationHandler {
-    private final Map<E, Supplier<? extends TileEngineBase_BC8>> engineTileConstructors =
-        new EnumMap<>(getEngineProperty().getValueClass());
+    private final Map<E, Class<? extends TileEngineBase_BC8>> engineTileClasses =
+        new EnumMap<>(getEngineProperty().getType());
 
-    public BlockEngineBase_BC8(Material material, String id) {
+    public BlockEngineBase_BC8(AbstractBlock.Settings material, String id) {
         super(material, id);
+        setDefaultState(getDefaultState().with(getEngineProperty(), getEngineType(0)));
     }
 
     // Engine directly related methods
 
-    public void registerEngine(E type, Supplier<? extends TileEngineBase_BC8> constructor) {
-        if (RegistryConfig.isEnabled("engines", getRegistryName() + "/" + type.name().toLowerCase(Locale.ROOT),
+    public void registerEngine(E type, Class<? extends TileEngineBase_BC8> tileClass) {
+        if (RegistryConfig.isEnabled("engines", RegistryConfig.getId(this) + "/" + type.name().toLowerCase(Locale.ROOT),
             getUnlocalizedName(type))) {
-            engineTileConstructors.put(type, constructor);
+            engineTileClasses.put(type, tileClass);
         }
     }
 
     public boolean isRegistered(E type) {
-        return engineTileConstructors.containsKey(type);
+        return engineTileClasses.containsKey(type);
     }
 
     @Nonnull
     public ItemStack getStack(E type) {
-        return new ItemStack(this, 1, type.ordinal());
+        ItemStack stack = new ItemStack(this);
+        stack.getOrCreateSubNbt("BlockStateTag").putString(getEngineProperty().getName(), getEngineProperty().name(type));
+        return stack;
     }
 
-    public abstract IProperty<E> getEngineProperty();
+    public E getEngineType(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return getEngineType(0);
+        NbtCompound stateTag = stack.getSubNbt("BlockStateTag");
+        if (stateTag != null) {
+            E type = getEngineProperty().parse(stateTag.getString(getEngineProperty().getName())).orElse(null);
+            if (type != null) return type;
+        }
+        // Preserve the variant when importing an older stack that still uses metadata.
+        return getEngineType(stack.getDamage());
+    }
+
+    public abstract Property<E> getEngineProperty();
 
     public abstract E getEngineType(int meta);
 
@@ -73,42 +90,63 @@ public abstract class BlockEngineBase_BC8<E extends Enum<E> & IEngineType> exten
     // BlockState
 
     @Override
-    protected BlockStateContainer createBlockState() {
-        return new BlockStateContainer(this, getEngineProperty());
+    protected void addProperties(List<Property<?>> properties) {
+        super.addProperties(properties);
+        properties.add(getEngineProperty());
     }
 
     @Override
-    public int getMetaFromState(IBlockState state) {
-        E type = state.getValue(getEngineProperty());
+    public BlockState getPlacementState(ItemPlacementContext context) {
+        E type = getEngineType(context.getStack());
+        if (!isRegistered(type)) return null;
+        // Choose the variant before the world constructs its block entity. Applying
+        // BlockStateTag after placement would leave the default engine's entity behind.
+        return super.getPlacementState(context).with(getEngineProperty(), type);
+    }
+
+    @Override
+    public ItemStack getPickStack(BlockView world, BlockPos pos, BlockState state) {
+        return getStack(state.get(getEngineProperty()));
+    }
+
+// @Override removed (R.Chen): no longer overrides — Phase 10
+    public int getMetaFromState(BlockState state) {
+        E type = state.get(getEngineProperty());
         return type.ordinal();
     }
 
-    @Override
-    public IBlockState getStateFromMeta(int meta) {
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public BlockState getStateFromMeta(int meta) {
         E engineType = getEngineType(meta);
-        return getDefaultState().withProperty(getEngineProperty(), engineType);
+        return getDefaultState().with(getEngineProperty(), engineType);
     }
 
     // Misc Block Overrides
 
     @Override
-    public boolean isOpaqueCube(IBlockState state) {
+    public int getOpacity(BlockState state, BlockView world, BlockPos pos) {
+        // The animated piston occupies only part of the block; sample light inside it.
+        return 0;
+    }
+
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public boolean isOpaqueCube(BlockState state) {
         return false;
     }
 
-    @Override
-    public boolean isFullBlock(IBlockState state) {
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public boolean isFullBlock(BlockState state) {
         return false;
     }
 
-    @Override
-    public boolean isFullCube(IBlockState state) {
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public boolean isFullCube(BlockState state) {
         return false;
     }
 
-    @Override
-    public BlockFaceShape getBlockFaceShape(IBlockAccess world, IBlockState state, BlockPos pos, EnumFacing side) {
-        TileEntity tile = world.getTileEntity(pos);
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public BlockFaceShape getBlockFaceShape(BlockView world, BlockState state, BlockPos pos, Direction side) {
+        BlockEntity tile = world.getBlockEntity(pos);
         if (tile instanceof TileEngineBase_BC8) {
             TileEngineBase_BC8 engine = (TileEngineBase_BC8) tile;
             if (side == engine.currentDirection.getOpposite()) {
@@ -120,9 +158,9 @@ public abstract class BlockEngineBase_BC8<E extends Enum<E> & IEngineType> exten
         return BlockFaceShape.UNDEFINED;
     }
 
-    @Override
-    public boolean isSideSolid(IBlockState base_state, IBlockAccess world, BlockPos pos, EnumFacing side) {
-        TileEntity tile = world.getTileEntity(pos);
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public boolean isSideSolid(BlockState base_state, BlockView world, BlockPos pos, Direction side) {
+        BlockEntity tile = world.getBlockEntity(pos);
         if (tile instanceof TileEngineBase_BC8) {
             TileEngineBase_BC8 engine = (TileEngineBase_BC8) tile;
             return side == engine.currentDirection.getOpposite();
@@ -131,41 +169,39 @@ public abstract class BlockEngineBase_BC8<E extends Enum<E> & IEngineType> exten
     }
 
     @Override
-    public EnumBlockRenderType getRenderType(IBlockState state) {
-        return EnumBlockRenderType.ENTITYBLOCK_ANIMATED;
+    public BlockRenderType getRenderType(BlockState state) {
+        return BlockRenderType.ENTITYBLOCK_ANIMATED;
     }
 
     @Override
-    public TileBC_Neptune createTileEntity(World world, IBlockState state) {
-        E engineType = state.getValue(getEngineProperty());
-        Supplier<? extends TileEngineBase_BC8> constructor = engineTileConstructors.get(engineType);
-        if (constructor == null) {
+    public TileBC_Neptune createBlockEntity(BlockPos pos, BlockState state) {
+        E engineType = state.get(getEngineProperty());
+        Class<? extends TileEngineBase_BC8> tileClass = engineTileClasses.get(engineType);
+        if (tileClass == null) {
             return null;
         }
-        TileEngineBase_BC8 tile = constructor.get();
-        tile.setWorld(world);
-        return tile;
+        return buildcraft.lib.registry.BlockEntityRegistry.create(tileClass, pos, state);
     }
 
-    @Override
-    public void getSubBlocks(CreativeTabs tab, NonNullList<ItemStack> list) {
-        for (E engine : getEngineProperty().getAllowedValues()) {
-            if (engineTileConstructors.containsKey(engine)) {
-                list.add(new ItemStack(this, 1, engine.ordinal()));
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public void getSubBlocks(ItemGroup tab, DefaultedList<ItemStack> list) {
+        for (E engine : getEngineProperty().getValues()) {
+            if (engineTileClasses.containsKey(engine)) {
+                list.add(getStack(engine));
             }
         }
     }
 
-    @Override
-    public int damageDropped(IBlockState state) {
-        return state.getValue(getEngineProperty()).ordinal();
+    // @Override -- removed: method does not exist in Fabric 1.20.1
+    public int damageDropped(BlockState state) {
+        return state.get(getEngineProperty()).ordinal();
     }
 
     @Override
-    public void neighborChanged(IBlockState state, World world, BlockPos pos, Block block, BlockPos fromPos) {
-        super.neighborChanged(state, world, pos, block, fromPos);
-        if (world.isRemote) return;
-        TileEntity tile = world.getTileEntity(pos);
+    public void neighborUpdate(BlockState state, World world, BlockPos pos, Block block, BlockPos fromPos, boolean notify) {
+        super.neighborUpdate(state, world, pos, block, fromPos, notify);
+        if (world.isClient) return;
+        BlockEntity tile = world.getBlockEntity(pos);
         if (tile instanceof TileEngineBase_BC8) {
             TileEngineBase_BC8 engine = (TileEngineBase_BC8) tile;
             engine.rotateIfInvalid();
@@ -175,12 +211,12 @@ public abstract class BlockEngineBase_BC8<E extends Enum<E> & IEngineType> exten
     // ICustomRotationHandler
 
     @Override
-    public EnumActionResult attemptRotation(World world, BlockPos pos, IBlockState state, EnumFacing sideWrenched) {
-        TileEntity tile = world.getTileEntity(pos);
+    public ActionResult attemptRotation(World world, BlockPos pos, BlockState state, Direction sideWrenched) {
+        BlockEntity tile = world.getBlockEntity(pos);
         if (tile instanceof TileEngineBase_BC8) {
             TileEngineBase_BC8 engine = (TileEngineBase_BC8) tile;
             return engine.attemptRotation();
         }
-        return EnumActionResult.FAIL;
+        return ActionResult.FAIL;
     }
 }

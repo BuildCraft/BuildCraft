@@ -22,11 +22,10 @@ import buildcraft.core.client.BuildCraftLaserManager;
 public class PathSubCache extends MarkerSubCache<PathConnection> {
     public PathSubCache(World world) {
         super(world, MarkerCache.CACHES.indexOf(PathCache.INSTANCE));
-        PathSavedData data = (PathSavedData) world.getPerWorldStorage().getOrLoadData(PathSavedData.class, PathSavedData.NAME);
-        if (data == null) {
-            data = new PathSavedData();
-            world.getPerWorldStorage().setData(PathSavedData.NAME, data);
-        }
+        PathSavedData data = world instanceof net.minecraft.server.world.ServerWorld server
+            ? server.getPersistentStateManager().getOrCreate(nbt -> {
+                var saved=new PathSavedData(); saved.readFromNBT(nbt); return saved;
+            }, PathSavedData::new, PathSavedData.NAME) : new PathSavedData();
         data.loadInto(this);
     }
 
@@ -38,7 +37,7 @@ public class PathSubCache extends MarkerSubCache<PathConnection> {
             if (conTo == null) {
                 return PathConnection.tryCreateConnection(this, from, to);
             } else {
-                return conTo.addMarker(from, to);
+                return conTo.addMarker(to, from);
             }
         } else {
             if (conTo == null) {
@@ -57,7 +56,7 @@ public class PathSubCache extends MarkerSubCache<PathConnection> {
             if (conTo == null) {
                 return true;
             } else {
-                return conTo.canAddMarker(from, to);
+                return conTo.canAddMarker(to, from);
             }
         } else {
             if (conTo == null) {
@@ -76,7 +75,7 @@ public class PathSubCache extends MarkerSubCache<PathConnection> {
             if (pos.equals(from)) {
                 continue;
             }
-            if (pos.distanceSq(from) > maxLengthSquared) {
+            if (pos.getSquaredDistance(from) > maxLengthSquared) {
                 continue;
             }
             if (canConnect(from, pos) || canConnect(pos, from)) {

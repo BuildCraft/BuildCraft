@@ -11,8 +11,8 @@ import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.util.Rotation;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.BlockRotation;
 import net.minecraft.util.math.BlockPos;
 
 import buildcraft.api.core.InvalidInputDataException;
@@ -44,14 +44,15 @@ public class Template extends Snapshot {
     }
 
     @Override
-    public NBTTagCompound serializeNBT() {
-        NBTTagCompound nbt = super.serializeNBT();
-        nbt.setByteArray("data", data.toByteArray());
+    public NbtCompound createNbt() { return serializeNBT(); }
+    public NbtCompound serializeNBT() {
+        NbtCompound nbt = super.serializeNBT();
+        nbt.putByteArray("data", data.toByteArray());
         return nbt;
     }
 
     @Override
-    public void deserializeNBT(NBTTagCompound nbt) throws InvalidInputDataException {
+    public void deserializeNBT(NbtCompound nbt) throws InvalidInputDataException {
         super.deserializeNBT(nbt);
         data = BitSet.valueOf(nbt.getByteArray("data"));
         if (data.length() > getDataSize()) {
@@ -69,7 +70,7 @@ public class Template extends Snapshot {
     }
 
     public class BuildingInfo extends Snapshot.BuildingInfo {
-        public BuildingInfo(BlockPos basePos, Rotation rotation) {
+        public BuildingInfo(BlockPos basePos, net.minecraft.util.BlockRotation rotation) {
             super(basePos, rotation);
         }
 
@@ -153,7 +154,7 @@ public class Template extends Snapshot {
             checkPos(fromX, y, fromZ);
             checkPos(toX, y, toZ);
             for (int z = fromZ; z <= toZ; z++) {
-                setLineX(fromX, toX, y, z, true);
+                setLineX(fromX, toX, y, z, value);
             }
         }
 
@@ -162,7 +163,7 @@ public class Template extends Snapshot {
             checkPos(fromX, fromY, z);
             checkPos(toX, toY, z);
             for (int y = fromY; y <= toY; y++) {
-                setLineX(fromX, toX, y, z, true);
+                setLineX(fromX, toX, y, z, value);
             }
         }
 

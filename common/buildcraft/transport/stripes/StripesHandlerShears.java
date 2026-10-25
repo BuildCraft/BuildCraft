@@ -1,61 +1,26 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.transport.stripes;
-
-import java.util.List;
-
-import net.minecraft.block.Block;
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.entity.player.EntityPlayerMP;
-import net.minecraft.init.Blocks;
-import net.minecraft.item.ItemShears;
-import net.minecraft.item.ItemStack;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.math.BlockPos;
+import buildcraft.api.transport.*;
+import buildcraft.lib.misc.BlockUtil;
+import net.minecraft.block.*;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.*;
+import net.minecraft.registry.tag.BlockTags;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.Hand;
+import net.minecraft.util.math.*;
 import net.minecraft.world.World;
-
-import net.minecraftforge.common.IShearable;
-
-import buildcraft.api.transport.IStripesActivator;
-import buildcraft.api.transport.IStripesHandlerItem;
-
 public enum StripesHandlerShears implements IStripesHandlerItem {
     INSTANCE;
-
-    @Override
-    public boolean handle(World world,
-                          BlockPos pos,
-                          EnumFacing direction,
-                          ItemStack stack,
-                          EntityPlayer player,
-                          IStripesActivator activator) {
-        if (!(stack.getItem() instanceof ItemShears)) {
-            return false;
-        }
-
-        pos = pos.offset(direction);
-        IBlockState state = world.getBlockState(pos);
-        Block block = state.getBlock();
-
-        if (block instanceof IShearable) {
-            IShearable shearableBlock = (IShearable) block;
-            if (shearableBlock.isShearable(stack, world, pos)) {
-                List<ItemStack> drops = shearableBlock.onSheared(stack, world, pos, 0);
-                if (stack.attemptDamageItem(1, player.getRNG(), player instanceof EntityPlayerMP ? (EntityPlayerMP) player : null)) {
-                    stack.shrink(1);
-                }
-                world.setBlockState(pos, Blocks.AIR.getDefaultState(), 11); // Might become obsolete in 1.12+
-                for (ItemStack dropStack : drops) {
-                    activator.sendItem(dropStack, direction);
-                }
-                return true;
-            }
-        }
-        return false;
+    @Override public boolean handle(World world,BlockPos pos,Direction side,ItemStack stack,PlayerEntity player,IStripesActivator activator){
+        if(!(stack.getItem() instanceof ShearsItem) || !(world instanceof ServerWorld server))return false;
+        var target=pos.offset(side);if(!StripesInteraction.loaded(world,target))return false;var state=world.getBlockState(target);
+        if(!(state.isIn(BlockTags.LEAVES) || state.isOf(Blocks.VINE) || state.isOf(Blocks.GLOW_LICHEN) || state.isOf(Blocks.GRASS) || state.isOf(Blocks.TALL_GRASS)
+            || state.isOf(Blocks.FERN) || state.isOf(Blocks.LARGE_FERN) || state.isOf(Blocks.DEAD_BUSH) || state.isOf(Blocks.COBWEB)))return false;
+        var drops=BlockUtil.breakBlockAndGetDrops(server,target,stack,player.getGameProfile(),false);
+        if(drops.isEmpty())throw new StripesInteraction.Denied();
+        stack.damage(1,player,p->p.sendToolBreakStatus(Hand.MAIN_HAND));
+        for(var drop:drops.get())if(!activator.sendItem(drop,side))activator.dropItem(drop,side);
+        return true;
     }
 }

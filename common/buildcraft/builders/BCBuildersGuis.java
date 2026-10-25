@@ -4,7 +4,7 @@
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package buildcraft.builders;
 
-import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.util.math.BlockPos;
 
 public enum BCBuildersGuis {
@@ -15,11 +15,27 @@ public enum BCBuildersGuis {
     REPLACER,
     FILLER_PLANNER;
 
-    public void openGUI(EntityPlayer player) {
-        player.openGui(BCBuilders.INSTANCE, ordinal(), player.getEntityWorld(), 0, 0, 0);
+    public void openGUI(PlayerEntity player) {
+        if(this==FILLER_PLANNER&&!player.getWorld().isClient){
+            var selection=buildcraft.core.marker.volume.EnumAddonSlot.getSelectingVolumeBoxAndSlot(player,
+                buildcraft.core.marker.volume.WorldSavedDataVolumeBoxes.get(player.getWorld()).volumeBoxes);
+            if(selection.getLeft()!=null&&selection.getLeft().addons.get(selection.getRight()) instanceof buildcraft.builders.addon.AddonFillerPlanner addon)
+                BCBuildersScreens.openPlanner(player,addon);
+        }
     }
 
-    public void openGUI(EntityPlayer player, BlockPos pos) {
-        player.openGui(BCBuilders.INSTANCE, ordinal(), player.getEntityWorld(), pos.getX(), pos.getY(), pos.getZ());
+    public void openGUI(PlayerEntity player, BlockPos pos) {
+        if(this==LIBRARY){BCBuildersScreens.openLibrary(player,pos);return;}
+        if(this==REPLACER){BCBuildersScreens.openReplacer(player,pos);return;}
+        if (this == ARCHITECT) { BCBuildersScreens.openArchitect(player, pos); return; }
+        if (this == BUILDER) {
+            BCBuildersScreens.openBuilder(player, pos);
+            return;
+        }
+        if (this == FILLER) {
+            BCBuildersScreens.openFiller(player, pos);
+            return;
+        }
+        // STUB(R.Chen): Forge player.openGui → Fabric ScreenHandler, deferred — Phase 10
     }
 }

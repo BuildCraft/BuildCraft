@@ -1,313 +1,146 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0
+ * Native directional laser transport. Remake by FelixMantra.
  */
-
 package buildcraft.silicon.tile;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Objects;
-
-import javax.annotation.Nonnull;
-
-import net.minecraft.block.state.IBlockState;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.ITickable;
-import net.minecraft.util.math.AxisAlignedBB;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Vec3d;
-import net.minecraft.world.World;
-
-import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
-import buildcraft.api.core.SafeTimeTracker;
-import buildcraft.api.mj.ILaserTarget;
-import buildcraft.api.mj.ILaserTargetBlock;
-import buildcraft.api.mj.MjAPI;
-import buildcraft.api.mj.MjBattery;
-import buildcraft.api.mj.MjCapabilityHelper;
+import java.util.*;
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.entity.BlockEntityType;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.math.*;
+import buildcraft.api.mj.*;
 import buildcraft.api.properties.BuildCraftProperties;
 import buildcraft.api.tiles.IDebuggable;
-
-import buildcraft.lib.block.ILocalBlockUpdateSubscriber;
-import buildcraft.lib.block.LocalBlockUpdateNotifier;
-import buildcraft.lib.client.render.DetachedRenderer.IDetachedRenderer;
-import buildcraft.lib.misc.LocaleUtil;
-import buildcraft.lib.misc.MessageUtil;
-import buildcraft.lib.misc.NBTUtilBC;
-import buildcraft.lib.misc.VolumeUtil;
+import buildcraft.lib.misc.PositionUtil;
 import buildcraft.lib.misc.data.AverageLong;
-import buildcraft.lib.misc.data.Box;
-import buildcraft.lib.mj.MjBatteryReceiver;
+import buildcraft.lib.misc.data.IdAllocator;
 import buildcraft.lib.net.PacketBufferBC;
-import buildcraft.lib.tile.TileBC_Neptune;
+import buildcraft.lib.tile.*;
 
-import buildcraft.silicon.BCSiliconBlocks;
-import buildcraft.silicon.client.render.AdvDebuggerLaser;
-
-public class TileLaser extends TileBC_Neptune implements ITickable, IDebuggable, ILocalBlockUpdateSubscriber {
-    private static final int TARGETING_RANGE = 6;
-
-    private final SafeTimeTracker clientLaserMoveInterval = new SafeTimeTracker(5, 10);
-    private final SafeTimeTracker serverTargetMoveInterval = new SafeTimeTracker(10, 20);
-
-    private final List<BlockPos> targetPositions = new ArrayList<>();
+public final class TileLaser extends TileBC_Neptune implements TickingBlockEntity,IDebuggable {
+    public static final IdAllocator IDS=TileBC_Neptune.IDS.makeChild("laser");
+    public static final int TARGETING_RANGE=6;
+    public static final long CAPACITY=1024*MjAPI.MJ,MAX_PER_TICK=4*MjAPI.MJ;
+    private final List<BlockPos> targets=new ArrayList<>();
+    private final AverageLong average=new AverageLong(100);
+    private final Connector connector=new Connector();
+    private long stored,lastTransfer,clientAverage,nextScan,nextChoose;
     private BlockPos targetPos;
     public Vec3d laserPos;
-    private boolean worldHasUpdated = true;
+    private boolean scanNeeded=true;
 
-    private final AverageLong avgPower = new AverageLong(100);
-    private long averageClient;
-    private final MjBattery battery;
-
-    public TileLaser() {
-        super();
-        battery = new MjBattery(1024 * MjAPI.MJ);
-        caps.addProvider(new MjCapabilityHelper(new MjBatteryReceiver(battery)));
+    public TileLaser(BlockEntityType<?> type,BlockPos pos,BlockState state){super(type,pos,state);}
+    @Override public IdAllocator getIdAllocator(){return IDS;}
+    public long getStoredPower(){return stored;}
+    public long getMaxPowerPerTick(){return MAX_PER_TICK;}
+    public long getAverageClient(){return clientAverage;}
+    public long getLastTransfer(){return lastTransfer;}
+    public BlockPos getTargetPos(){return targetPos;}
+    @Override public IMjConnector getMjConnector(Direction side){return isStorageAvailable()?connector:null;}
+    @Override public void onLoad(){super.onLoad();scanNeeded=true;}
+    @Override public void onNeighbourBlockChanged(Block block,BlockPos neighbor){super.onNeighbourBlockChanged(block,neighbor);scanNeeded=true;}
+    private Direction facing(){return getCachedState().get(BuildCraftProperties.BLOCK_FACING_6);}
+    private boolean inCone(BlockPos at) {
+        var d=at.subtract(pos);var face=facing();
+        int forward=d.getX()*face.getOffsetX()+d.getY()*face.getOffsetY()+d.getZ()*face.getOffsetZ();
+        if(forward<1 || forward>TARGETING_RANGE)return false;
+        return switch(face.getAxis()) {
+            case X -> Math.abs(d.getY())<forward && Math.abs(d.getZ())<forward;
+            case Y -> Math.abs(d.getX())<forward && Math.abs(d.getZ())<forward;
+            case Z -> Math.abs(d.getX())<forward && Math.abs(d.getY())<forward;
+        };
     }
-
-    @Override
-    public int getUpdateRange() {
-        return TARGETING_RANGE;
+    private ILaserTarget target(BlockPos at) {
+        if(at==null || !inCone(at) || !world.isChunkLoaded(at) || !(world.getBlockState(at).getBlock() instanceof ILaserTargetBlock)
+            || !(world.getBlockEntity(at) instanceof ILaserTarget target) || target.isInvalidTarget())return null;
+        for(var between:PositionUtil.getAllOnPath(pos,at)) {
+            if(between.equals(pos) || between.equals(at))continue;
+            if(!world.isChunkLoaded(between) || !world.isAir(between))return null;
+        }
+        return target;
     }
-
-    @Override
-    public BlockPos getSubscriberPos() {
-        return getPos();
+    private void scan() {
+        targets.clear();
+        for(int x=-TARGETING_RANGE;x<=TARGETING_RANGE;x++)for(int y=-TARGETING_RANGE;y<=TARGETING_RANGE;y++)for(int z=-TARGETING_RANGE;z<=TARGETING_RANGE;z++) {
+            BlockPos at=pos.add(x,y,z);
+            if(inCone(at) && target(at)!=null)targets.add(at);
+        }
+        nextScan=world.getTime()+20;scanNeeded=false;
     }
-
-    @Override
-    public void setWorldUpdated(World world, BlockPos eventPos, IBlockState oldState, IBlockState newState, int flags) {
-        this.worldHasUpdated = true;
+    private void choose() {
+        var candidates=new ArrayList<BlockPos>();
+        for(var at:targets){var target=target(at);if(target!=null && target.getRequiredLaserPower()>0)candidates.add(at);}
+        targetPos=candidates.isEmpty()?null:candidates.get(world.random.nextInt(candidates.size()));
+        nextChoose=world.getTime()+10+world.random.nextInt(21);
     }
-
-    private void findPossibleTargets() {
-        targetPositions.clear();
-        IBlockState state = world.getBlockState(pos);
-        if (state.getBlock() != BCSiliconBlocks.laser) {
+    @Override public void tick() {
+        if(world==null || !isStorageAvailable())return;
+        if(world.isClient) {
+            if(targetPos==null || lastTransfer<=0)laserPos=null;
+            else if(laserPos==null || world.getTime()%5==0)
+                laserPos=Vec3d.of(targetPos).add((5.5+world.random.nextInt(6))/16,.5625,(5.5+world.random.nextInt(6))/16);
             return;
         }
-        EnumFacing face = state.getValue(BuildCraftProperties.BLOCK_FACING_6);
-
-        VolumeUtil.iterateCone(world, pos, face, TARGETING_RANGE, true, (w, s, p, visible) -> {
-            if (!visible) {
-                return;
-            }
-            IBlockState stateAt = world.getBlockState(p);
-            if (stateAt.getBlock() instanceof ILaserTargetBlock) {
-                TileEntity tileAt = world.getTileEntity(p);
-                if (tileAt instanceof ILaserTarget) {
-                    targetPositions.add(p);
-
-                }
-            }
-        });
-    }
-
-    private void randomlyChooseTargetPos() {
-        List<BlockPos> targetsNeedingPower = new ArrayList<>();
-        for(BlockPos position: targetPositions) {
-            if (isPowerNeededAt(position)) {
-                targetsNeedingPower.add(position);
+        average.tick();BlockPos before=targetPos;boolean wasFiring=lastTransfer>0;lastTransfer=0;
+        if(scanNeeded || world.getTime()>=nextScan)scan();
+        var target=target(targetPos);
+        if(target==null || target.getRequiredLaserPower()<=0 || world.getTime()>=nextChoose){choose();target=target(targetPos);}
+        if(target!=null && stored>0) {
+            long ramp=MAX_PER_TICK*(stored+MAX_PER_TICK)/(CAPACITY/2);
+            long sent=Math.min(stored,Math.min(MAX_PER_TICK,Math.min(ramp,Math.max(0,target.getRequiredLaserPower()))));
+            if(sent>0) {
+                long excess=target.receiveLaserPower(sent);
+                if(excess<0 || excess>sent)throw new IllegalStateException("Invalid laser target energy remainder");
+                lastTransfer=sent-excess;stored-=lastTransfer;
+                if(lastTransfer>0){average.push(lastTransfer);markDirty();}
             }
         }
-        if (targetsNeedingPower.isEmpty()) {
-            targetPos = null;
-            return;
-        }
-        targetPos = targetsNeedingPower.get(world.rand.nextInt(targetsNeedingPower.size()));
-    }
-
-    private boolean isPowerNeededAt(BlockPos position) {
-        if (position != null) {
-            TileEntity tile = world.getTileEntity(position);
-            if (tile instanceof ILaserTarget) {
-                ILaserTarget target = (ILaserTarget) tile;
-                return target.getRequiredLaserPower() > 0;
-            }
-        }
-        return false;
-    }
-
-    private ILaserTarget getTarget() {
-        if (targetPos != null) {
-            if (world.getTileEntity(targetPos) instanceof ILaserTarget) {
-                return (ILaserTarget) world.getTileEntity(targetPos);
-            }
-        }
-        return null;
-    }
-
-    private void updateLaser() {
-        if (targetPos != null) {
-            laserPos = new Vec3d(targetPos)
-                .addVector(
-                    (5 + world.rand.nextInt(6) + 0.5) / 16D,
-                    9 / 16D,
-                    (5 + world.rand.nextInt(6) + 0.5) / 16D
-                );
-        } else {
-            laserPos = null;
-        }
-    }
-
-    public long getAverageClient() {
-        return averageClient;
-    }
-
-    public long getMaxPowerPerTick() {
-        return 4 * MjAPI.MJ;
-    }
-
-    @Override
-    public void update() {
-        if (world.isRemote) {
-            // set laser render position on client side
-            if (clientLaserMoveInterval.markTimeIfDelay(world) || targetPos == null) {
-                updateLaser();
-            }
-            return;
-        }
-
-        // set target tile on server side
-        avgPower.tick();
-
-        BlockPos previousTargetPos = targetPos;
-        if (worldHasUpdated) {
-            findPossibleTargets();
-            worldHasUpdated = false;
-        }
-
-        if (!isPowerNeededAt(targetPos)) {
-            targetPos = null;
-        }
-
-        if (serverTargetMoveInterval.markTimeIfDelay(world) || !isPowerNeededAt(targetPos)) {
-            randomlyChooseTargetPos();
-        }
-
-        ILaserTarget target = getTarget();
-        if (target != null) {
-            long max = getMaxPowerPerTick();
-            max *= battery.getStored() + max;
-            max /= battery.getCapacity() / 2;
-            max = Math.min(Math.min(max, getMaxPowerPerTick()), target.getRequiredLaserPower());
-            long power = battery.extractPower(0, max);
-            long excess = target.receiveLaserPower(power);
-            if (excess > 0) {
-                battery.addPowerChecking(excess, false);
-            }
-            avgPower.push(power - excess);
-        } else {
-            avgPower.clear();
-        }
-
-        if (!Objects.equals(previousTargetPos, targetPos) || true) {
+        if(!Objects.equals(before,targetPos) || wasFiring!=(lastTransfer>0) || world.getTime()%5==0)
             sendNetworkUpdate(NET_RENDER_DATA);
-        }
-
-        markChunkDirty();
     }
-
-    @Override
-    public NBTTagCompound writeToNBT(NBTTagCompound nbt) {
-        super.writeToNBT(nbt);
-        nbt.setTag("battery", battery.serializeNBT());
-        if (laserPos != null) {
-            nbt.setTag("laser_pos", NBTUtilBC.writeVec3d(laserPos));
+    private final class Connector implements IMjReceiver,IMjReadable {
+        @Override public boolean canConnect(IMjConnector other){return isStorageAvailable() && other!=null;}
+        @Override public boolean canReceive(){return isStorageAvailable() && world!=null && !world.isClient;}
+        @Override public long getPowerRequested(){return canReceive()?CAPACITY-stored:0;}
+        @Override public long receivePower(long amount,boolean simulate) {
+            if(amount<0)throw new IllegalArgumentException("Negative laser energy");
+            long accepted=Math.min(amount,getPowerRequested());
+            if(!simulate && accepted>0){stored+=accepted;markDirty();}
+            return amount-accepted;
         }
-        if (targetPos != null) {
-            nbt.setTag("target_pos", NBTUtilBC.writeBlockPos(targetPos));
-        }
-        avgPower.writeToNbt(nbt, "average_power");
-        return nbt;
+        @Override public long getStored(){return isStorageAvailable()?stored:0;}
+        @Override public long getCapacity(){return isStorageAvailable()?CAPACITY:0;}
     }
-
-    @Override
-    public void readFromNBT(NBTTagCompound nbt) {
+    @Override public void writeNbt(NbtCompound nbt) {
+        super.writeNbt(nbt);var battery=new NbtCompound();battery.putLong("stored",stored);nbt.put("battery",battery);
+    }
+    @Override public void readFromNBT(NbtCompound nbt) {
         super.readFromNBT(nbt);
-        // TODO: remove in next version
-        if (nbt.hasKey("mj_battery")) {
-            nbt.setTag("battery", nbt.getTag("mj_battery"));
-        }
-        battery.deserializeNBT(nbt.getCompoundTag("battery"));
-        targetPos = NBTUtilBC.readBlockPos(nbt.getTag("target_pos"));
-        laserPos = NBTUtilBC.readVec3d(nbt.getTag("laser_pos"));
-        avgPower.readFromNbt(nbt, "average_power");
+        stored=Math.max(0,Math.min(CAPACITY,nbt.getCompound(nbt.contains("battery")?"battery":"mj_battery").getLong("stored")));
+        targetPos=null;lastTransfer=0;laserPos=null;scanNeeded=true;
     }
-
-    @Override
-    public void writePayload(int id, PacketBufferBC buffer, Side side) {
-        super.writePayload(id, buffer, side);
-        if (side == Side.SERVER) {
-            if (id == NET_RENDER_DATA) {
-                battery.writeToBuffer(buffer);
-                buffer.writeBoolean(targetPos != null);
-                if (targetPos != null) {
-                    MessageUtil.writeBlockPos(buffer, targetPos);
-                }
-                buffer.writeLong((long) avgPower.getAverage());
-            }
+    @Override public void writePayload(int id,PacketBufferBC buffer,NetSide side) {
+        super.writePayload(id,buffer,side);
+        if(side==NetSide.SERVER && id==NET_RENDER_DATA) {
+            buffer.writeLong(stored);buffer.writeBoolean(targetPos!=null);
+            if(targetPos!=null)buffer.writeBlockPos(targetPos);
+            buffer.writeLong(lastTransfer);buffer.writeLong(Math.max(0,Math.min(MAX_PER_TICK,Math.round(average.getAverage()))));
         }
     }
-
-    @Override
-    public void readPayload(int id, PacketBufferBC buffer, Side side, MessageContext ctx) throws IOException {
-        super.readPayload(id, buffer, side, ctx);
-        if (side == Side.CLIENT) {
-            if (id == NET_RENDER_DATA) {
-                battery.readFromBuffer(buffer);
-                if (buffer.readBoolean()) {
-                    targetPos = MessageUtil.readBlockPos(buffer);
-                } else {
-                    targetPos = null;
-                }
-                averageClient = buffer.readLong();
-            }
+    @Override public void readPayload(int id,PacketBufferBC buffer,NetSide side,Object context) throws IOException {
+        super.readPayload(id,buffer,side,context);
+        if(side==NetSide.CLIENT && id==NET_RENDER_DATA) {
+            long energy=buffer.readLong();BlockPos at=buffer.readBoolean()?buffer.readBlockPos():null;
+            long sent=buffer.readLong(),avg=buffer.readLong();
+            if(energy<0 || energy>CAPACITY || sent<0 || sent>MAX_PER_TICK || avg<0 || avg>MAX_PER_TICK
+                || at!=null && !inCone(at) || at==null && sent!=0)throw new IOException("Invalid laser state");
+            stored=energy;targetPos=at;lastTransfer=sent;clientAverage=avg;
+            if(at==null || sent==0)laserPos=null;
         }
     }
-
-    @Override
-    public void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
-        left.add("battery = " + battery.getDebugString());
-        left.add("target = " + targetPos);
-        left.add("laser = " + laserPos);
-        left.add("average = " + LocaleUtil.localizeMjFlow(averageClient == 0 ? (long) avgPower.getAverage() : averageClient));
-    }
-
-    @Override
-    public void validate() {
-        super.validate();
-        if (!world.isRemote) {
-            LocalBlockUpdateNotifier.instance(world).registerSubscriberForUpdateNotifications(this);
-        }
-    }
-
-    @Override
-    public void invalidate() {
-        super.invalidate();
-        if (!world.isRemote) {
-            LocalBlockUpdateNotifier.instance(world).removeSubscriberFromUpdateNotifications(this);
-        }
-    }
-
-    @Nonnull
-    @Override
-    @SideOnly(Side.CLIENT)
-    public AxisAlignedBB getRenderBoundingBox() {
-        return new Box(this).extendToEncompass(targetPos).getBoundingBox();
-    }
-
-    @Override
-    @SideOnly(Side.CLIENT)
-    public IDetachedRenderer getDebugRenderer() {
-        return new AdvDebuggerLaser(this);
+    @Override public void getDebugInfo(List<String> left,List<String> right,Direction side) {
+        left.add("MJ = "+stored+"/"+CAPACITY);left.add("laser target = "+targetPos);left.add("sent = "+lastTransfer);
     }
 }

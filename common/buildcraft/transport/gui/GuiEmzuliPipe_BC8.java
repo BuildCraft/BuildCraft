@@ -2,147 +2,111 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
-
 package buildcraft.transport.gui;
 
-import java.util.function.Consumer;
-import java.util.function.Supplier;
-
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.item.EnumDyeColor;
-import net.minecraft.util.ResourceLocation;
-
-import buildcraft.api.core.render.ISprite;
-
-import buildcraft.lib.BCLibSprites;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.tooltip.Tooltip;
+import net.minecraft.client.gui.widget.PressableWidget;
+import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
 import buildcraft.lib.gui.GuiBC8;
-import buildcraft.lib.gui.GuiElementToolTip;
-import buildcraft.lib.gui.GuiIcon;
-import buildcraft.lib.gui.ISimpleDrawable;
-import buildcraft.lib.gui.ITooltipElement;
-import buildcraft.lib.gui.button.GuiButtonDrawable;
-import buildcraft.lib.gui.elem.GuiElementDrawable;
-import buildcraft.lib.gui.elem.ToolTip;
-import buildcraft.lib.gui.pos.GuiRectangle;
-import buildcraft.lib.gui.pos.IGuiArea;
-import buildcraft.lib.gui.pos.IGuiPosition;
-import buildcraft.lib.misc.ColourUtil;
-import buildcraft.lib.misc.LocaleUtil;
-
-import buildcraft.core.BCCoreSprites;
-import buildcraft.transport.BCTransportSprites;
 import buildcraft.transport.container.ContainerEmzuliPipe_BC8;
-import buildcraft.transport.pipe.behaviour.PipeBehaviourEmzuli;
 import buildcraft.transport.pipe.behaviour.PipeBehaviourEmzuli.SlotIndex;
 
+@Environment(EnvType.CLIENT)
 public class GuiEmzuliPipe_BC8 extends GuiBC8<ContainerEmzuliPipe_BC8> {
-    private static final ResourceLocation TEXTURE =
-        new ResourceLocation("buildcrafttransport:textures/gui/pipe_emzuli.png");
-    private static final int SIZE_X = 176, SIZE_Y = 166;
-    private static final GuiIcon ICON_GUI = new GuiIcon(TEXTURE, 0, 0, SIZE_X, SIZE_Y);
-    private static final GuiIcon ICON_NO_PAINT = new GuiIcon(TEXTURE, SIZE_X, 40, 16, 16);
-    private static final GuiButtonDrawable.Builder PAINT_BUTTON_BUILDER;
+    private static final Identifier TEXTURE = new Identifier("buildcrafttransport:textures/gui/pipe_emzuli.png");
+    private final PaintButton[] paints = new PaintButton[4];
 
-    static {
-        GuiRectangle rect = new GuiRectangle(20, 20);
-        GuiIcon enabled = new GuiIcon(TEXTURE, 176, 0, 20, 20, 256);
-        PAINT_BUTTON_BUILDER = new GuiButtonDrawable.Builder(rect, enabled);
-        PAINT_BUTTON_BUILDER.active = enabled.offset(0, 20);
+    public GuiEmzuliPipe_BC8(ContainerEmzuliPipe_BC8 handler, PlayerInventory inventory, Text title) {
+        super(handler, inventory, title);
+        xSize = 176;
+        ySize = 166;
     }
 
-    public GuiEmzuliPipe_BC8(EntityPlayer player, PipeBehaviourEmzuli behaviour) {
-        super(new ContainerEmzuliPipe_BC8(player, behaviour));
-        xSize = SIZE_X;
-        ySize = SIZE_Y;
+    @Override protected void init() {
+        super.init();
+        for (var slot : SlotIndex.VALUES) paints[slot.ordinal()] = addDrawableChild(new PaintButton(slot));
     }
 
-    @Override
-    public void initGui() {
-        super.initGui();
-        addButton(SlotIndex.SQUARE, 49, 19);
-        addButton(SlotIndex.CIRCLE, 49, 47);
-        addButton(SlotIndex.TRIANGLE, 106, 19);
-        addButton(SlotIndex.CROSS, 106, 47);
+    @Override protected void handledScreenTick() {
+        super.handledScreenTick();
+        for (var button : paints) button.refreshTooltip();
     }
 
-    private void addButton(SlotIndex index, int x, int y) {
-        Supplier<EnumDyeColor> getter = () -> container.behaviour.slotColours.get(index);
-        Consumer<EnumDyeColor> setter = c -> container.paintWidgets.get(index).setColour(c);
+    @Override public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        if (button == 1 || button == 2) {
+            for (var paint : paints) if (paint.isMouseOver(mouseX, mouseY)) { paint.change(button); return true; }
+        }
+        return super.mouseClicked(mouseX, mouseY, button);
+    }
 
-        IGuiPosition elem = mainGui.rootElement.offset(x, y);
-        GuiButtonDrawable button = new GuiButtonDrawable(mainGui, index.name(), elem, PAINT_BUTTON_BUILDER);
-        button.registerListener((b, key) -> {
-            final EnumDyeColor old = getter.get();
-            EnumDyeColor nColour;
-            switch (key) {
-                case 0: {
-                    nColour = ColourUtil.getNextOrNull(old);
-                    break;
-                }
-                case 1: {
-                    nColour = ColourUtil.getPrevOrNull(old);
-                    break;
-                }
-                case 2: {
-                    nColour = null;
-                    break;
-                }
-                default: {
-                    return;
-                }
+    @Override public void drawElementBackgrounds(DrawContext context, float delta) {
+        context.drawTexture(TEXTURE, x, y, 0, 0, xSize, ySize);
+        for (var slot : SlotIndex.VALUES) {
+            int sx = x + (slot.ordinal() < 2 ? 6 : 157), sy = y + (slot.ordinal() % 2 == 0 ? 24 : 52);
+            boolean active = container.isActive(slot);
+            context.fill(sx, sy, sx + 10, sy + 10, active ? 0xff4b9c39 : 0xff777777);
+            if (container.isCurrent(slot)) context.drawText(textRenderer, ">", sx + 2, sy + 1, 0xffffffff, false);
+        }
+        super.drawElementBackgrounds(context, delta);
+    }
+
+    @Override public void drawElementForegrounds(DrawContext context, float delta) {
+        context.drawText(textRenderer, title, x + (xSize - textRenderer.getWidth(title)) / 2, y + 6, 0x404040, false);
+        context.drawText(textRenderer, playerInventoryTitle, x + 8, y + 73, 0x404040, false);
+        super.drawElementForegrounds(context, delta);
+    }
+
+    @Override public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+        super.render(context, mouseX, mouseY, delta);
+        for (var slot : SlotIndex.VALUES) {
+            int sx = x + (slot.ordinal() < 2 ? 4 : 155), sy = y + (slot.ordinal() % 2 == 0 ? 21 : 49);
+            if (mouseX >= sx && mouseX < sx + 16 && mouseY >= sy && mouseY < sy + 16) {
+                String key = container.isCurrent(slot) ? "current" : container.isActive(slot) ? "active" : "inactive";
+                context.drawTooltip(textRenderer, Text.translatable("gui.buildcrafttransport.emzuli." + key), mouseX, mouseY);
             }
-            setter.accept(nColour);
-        });
-        mainGui.shownElements.add(button);
-
-        // Button paintbrush
-        IGuiArea area = new GuiRectangle(20, 20).offset(elem);
-        ISimpleDrawable paintIcon = (px, py) -> {
-            EnumDyeColor colour = getter.get();
-            if (colour == null) {
-                ICON_NO_PAINT.drawAt(px + 2, py + 2);
-            } else {
-                ISprite sprite = BCTransportSprites.ACTION_PIPE_COLOUR[colour.ordinal()];
-                GuiIcon.drawAt(sprite, px + 2, py + 2, 16);
-            }
-        };
-        mainGui.shownElements.add(new GuiElementDrawable(mainGui, area, paintIcon, false));
-        ITooltipElement tooltips = list -> {
-            EnumDyeColor colour = getter.get();
-            String line;
-            if (colour == null) {
-                line = LocaleUtil.localize("gui.pipes.emzuli.nopaint");
-            } else {
-                line = LocaleUtil.localize("gui.pipes.emzuli.paint", ColourUtil.getTextFullTooltip(colour));
-            }
-            list.add(new ToolTip(line));
-        };
-        mainGui.shownElements.add(new GuiElementToolTip(mainGui, area, tooltips));
-    }
-
-    @Override
-    protected void drawBackgroundLayer(float partialTicks) {
-        ICON_GUI.drawAt(mainGui.rootElement);
-
-        SlotIndex currentSlot = container.behaviour.getCurrentSlot();
-        for (SlotIndex index : container.behaviour.getActiveSlots()) {
-            boolean current = index == currentSlot;
-            int x = (index.ordinal() < 2 ? 4 : 155);
-            int y = (index.ordinal() % 2 == 0 ? 21 : 49);
-            ISprite sprite = current ? BCCoreSprites.TRIGGER_TRUE : BCLibSprites.LOCK;
-            GuiIcon.drawAt(sprite, mainGui.rootElement.getX() + x, mainGui.rootElement.getY() + y, 16);
         }
     }
 
-    @Override
-    protected void drawForegroundLayer() {
-        String title = LocaleUtil.localize("gui.pipes.emzuli.title");
-        double titleX = mainGui.rootElement.getX() + (xSize - fontRenderer.getStringWidth(title)) / 2;
-        fontRenderer.drawString(title, (int) titleX, (int) mainGui.rootElement.getY() + 6, 0x404040);
-
-        int invX = (int) mainGui.rootElement.getX() + 8;
-        int invY = (int) mainGui.rootElement.getY() + ySize - 93;
-        fontRenderer.drawString(LocaleUtil.localize("gui.inventory"), invX, invY, 0x404040);
+    private final class PaintButton extends PressableWidget {
+        private final SlotIndex slot;
+        PaintButton(SlotIndex slot) {
+            super(x + (slot.ordinal() < 2 ? 49 : 106), y + (slot.ordinal() % 2 == 0 ? 19 : 47), 20, 20, Text.empty());
+            this.slot = slot;
+            refreshTooltip();
+        }
+        void refreshTooltip() {
+            var colour = container.getColour(slot);
+            Text label = colour == null ? Text.translatable("gui.buildcrafttransport.emzuli.no_paint")
+                : Text.translatable("gui.buildcrafttransport.emzuli.paint", Text.translatable("item.minecraft." + colour.getName() + "_dye"));
+            setMessage(label);
+            setTooltip(Tooltip.of(label.copy().append("\n").append(Text.translatable("gui.buildcrafttransport.emzuli.paint_controls"))));
+        }
+        void change(int button) {
+            var old = container.getColour(slot);
+            int encoded = old == null ? 0 : old.getId() + 1;
+            encoded = button == 2 ? 0 : Math.floorMod(encoded + (button == 1 ? -1 : 1), 17);
+            if (client.interactionManager != null) client.interactionManager.clickButton(container.syncId, slot.ordinal() * 17 + encoded);
+        }
+        @Override public void onPress() { change(0); }
+        @Override public void renderButton(DrawContext context, int mouseX, int mouseY, float delta) {
+            context.drawTexture(TEXTURE, getX(), getY(), 176, isHovered() || isFocused() ? 20 : 0, 20, 20);
+            var colour = container.getColour(slot);
+            if (colour == null) context.drawText(textRenderer, "×", getX() + 7, getY() + 6, 0xff555555, false);
+            else {
+                context.fill(getX() + 4, getY() + 4, getX() + 16, getY() + 16, 0xff000000 | colour.getSignColor());
+                context.fill(getX() + 6, getY() + 6, getX() + 9, getY() + 8, 0xffeeeeee);
+            }
+        }
+        @Override protected void appendClickableNarrations(net.minecraft.client.gui.screen.narration.NarrationMessageBuilder builder) {
+            appendDefaultNarrations(builder);
+        }
     }
 }

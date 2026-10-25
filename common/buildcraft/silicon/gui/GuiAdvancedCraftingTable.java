@@ -1,255 +1,127 @@
-/* Copyright (c) 2016 SpaceToad and the BuildCraft team
- * 
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+/* Copyright (c) 2016 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.silicon.gui;
 
-import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
-
-import net.minecraft.client.gui.GuiButton;
-import net.minecraft.client.gui.GuiButtonImage;
-import net.minecraft.client.gui.recipebook.GuiRecipeBook;
-import net.minecraft.client.gui.recipebook.IRecipeShownListener;
-import net.minecraft.client.resources.I18n;
-import net.minecraft.inventory.ClickType;
-import net.minecraft.inventory.InventoryCrafting;
-import net.minecraft.inventory.Slot;
+import java.util.*;
+import net.fabricmc.api.*;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.tooltip.Tooltip;
+import net.minecraft.client.gui.widget.*;
+import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.ItemStack;
-import net.minecraft.item.crafting.IRecipe;
-import net.minecraft.item.crafting.Ingredient;
-import net.minecraft.util.ResourceLocation;
-
-import net.minecraftforge.common.crafting.IShapedRecipe;
-
-import buildcraft.api.core.BCLog;
-
+import net.minecraft.recipe.*;
+import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
 import buildcraft.lib.gui.GuiBC8;
-import buildcraft.lib.gui.GuiIcon;
-import buildcraft.lib.gui.ledger.LedgerHelp;
-import buildcraft.lib.gui.pos.GuiRectangle;
-import buildcraft.lib.gui.recipe.GuiRecipeBookPhantom;
-import buildcraft.lib.registry.TagManager;
-
 import buildcraft.silicon.container.ContainerAdvancedCraftingTable;
 
-public class GuiAdvancedCraftingTable extends GuiBC8<ContainerAdvancedCraftingTable> implements IRecipeShownListener {
-    private static final ResourceLocation TEXTURE_BASE = new ResourceLocation("buildcraftsilicon:textures/gui/advanced_crafting_table.png");
-    private static final ResourceLocation VANILLA_CRAFTING_TABLE = new ResourceLocation("textures/gui/container/crafting_table.png");
-    private static final int SIZE_X = 176, SIZE_Y = 241;
-    private static final GuiIcon ICON_GUI = new GuiIcon(TEXTURE_BASE, 0, 0, SIZE_X, SIZE_Y);
-    private static final GuiIcon ICON_PROGRESS = new GuiIcon(TEXTURE_BASE, SIZE_X, 0, 4, 70);
-    private static final GuiRectangle RECT_PROGRESS = new GuiRectangle(164, 7, 4, 70);
+/** Native laser crafting, protected template and searchable unlocked recipes. Remake by FelixMantra. */
+@Environment(EnvType.CLIENT)
+public class GuiAdvancedCraftingTable extends GuiBC8<ContainerAdvancedCraftingTable> {
+    private static final Identifier TEXTURE=new Identifier("buildcraftsilicon:textures/gui/advanced_crafting_table.png");
+    private boolean bookOpen;
+    private int page;
+    private int refreshTicks;
+    private String query="";
+    private TextFieldWidget search;
+    private List<CraftingRecipe> recipes=List.of();
+    private final buildcraft.lib.gui.ledger.LedgerOwnership ownership;
 
-    private final GuiRecipeBookPhantom recipeBook;
-    /** If true then the recipe book will be drawn on top of this GUI, rather than beside it */
-    private boolean widthTooNarrow;
-    private GuiButtonImage recipeButton;
-
-    public GuiAdvancedCraftingTable(ContainerAdvancedCraftingTable container) {
-        super(container);
-        xSize = SIZE_X;
-        ySize = SIZE_Y;
-        GuiRecipeBookPhantom book;
-        try {
-            book = new GuiRecipeBookPhantom(this::sendRecipe);
-        } catch (ReflectiveOperationException e) {
-            BCLog.logger.warn("[silicon.gui] An exception was thrown while creating the recipe book gui!", e);
-            book = null;
-        }
-        recipeBook = book;
-        mainGui.shownElements.add(new LedgerHelp(mainGui, true));
+    public GuiAdvancedCraftingTable(ContainerAdvancedCraftingTable container,PlayerInventory inventory,Text title) {
+        super(container,inventory,title);xSize=176;ySize=241;
+        ownership=(buildcraft.lib.gui.ledger.LedgerOwnership)shownElements.stream()
+            .filter(buildcraft.lib.gui.ledger.LedgerOwnership.class::isInstance).findFirst().orElseThrow();
     }
-
-    private void sendRecipe(IRecipe recipe) {
-        List<ItemStack> stacks = new ArrayList<>(9);
-
-        int maxX = recipe instanceof IShapedRecipe ? ((IShapedRecipe) recipe).getRecipeWidth() : 3;
-        int maxY = recipe instanceof IShapedRecipe ? ((IShapedRecipe) recipe).getRecipeHeight() : 3;
-        int offsetX = maxX == 1 ? 1 : 0;
-        int offsetY = maxY == 1 ? 1 : 0;
-        List<Ingredient> ingredients = recipe.getIngredients();
-        if (ingredients.isEmpty()) {
-            return;
-        }
-        for (int y = 0; y < 3; y++) {
-            for (int x = 0; x < 3; x++) {
-                if (x < offsetX || y < offsetY) {
-                    stacks.add(ItemStack.EMPTY);
-                    continue;
-                }
-                int i = x - offsetX + (y - offsetY) * maxX;
-                if (i >= ingredients.size() || x - offsetX >= maxX) {
-                    stacks.add(ItemStack.EMPTY);
-                } else {
-                    Ingredient ing = ingredients.get(i);
-                    ItemStack[] matching = ing.getMatchingStacks();
-                    if (matching.length >= 1) {
-                        stacks.add(matching[0]);
-                    } else {
-                        stacks.add(ItemStack.EMPTY);
-                    }
-                }
+    @Override protected boolean shouldAddHelpLedger(){return false;}
+    @Override protected void init() {
+        super.init();
+        shownElements.remove(ownership);
+        if(!bookOpen)shownElements.add(ownership);
+        if(bookOpen)x=(width-318)/2;
+        addDrawableChild(ButtonWidget.builder(Text.literal("R"),button->{bookOpen=!bookOpen;clearAndInit();})
+            .dimensions(x+5,y+17,20,18).tooltip(Tooltip.of(Text.translatable("gui.recipebook.toggleRecipes"))).build());
+        if(bookOpen) {
+            search=new TextFieldWidget(textRenderer,x+185,y+7,122,18,Text.translatable("gui.recipebook.search_hint"));
+            search.setMaxLength(80);search.setText(query);search.setChangedListener(value->{query=value;page=0;filterRecipes();});
+            addDrawableChild(search);
+            addDrawableChild(ButtonWidget.builder(Text.literal("<"),button->{if(page>0)page--;})
+                .dimensions(x+185,y+219,30,16).build());
+            addDrawableChild(ButtonWidget.builder(Text.literal(">"),button->{if((page+1)*20<recipes.size())page++;})
+                .dimensions(x+277,y+219,30,16).build());
+            filterRecipes();
+        } else search=null;
+    }
+    private void filterRecipes() {
+        String needle=query.toLowerCase(Locale.ROOT);
+        recipes=client.world.getRecipeManager().listAllOfType(RecipeType.CRAFTING).stream()
+            .filter(recipe->recipe.fits(3,3) && !recipe.isIgnoredInRecipeBook() && !recipe.getIngredients().isEmpty()
+                && (client.player.isCreative() || client.player.getRecipeBook().contains(recipe)))
+            .filter(recipe->recipe.getOutput(client.world.getRegistryManager()).getName().getString().toLowerCase(Locale.ROOT).contains(needle)
+                || recipe.getId().toString().contains(needle))
+            .sorted(Comparator.comparing(recipe->recipe.getId().toString())).toList();
+        page=Math.min(page,Math.max(0,(recipes.size()-1)/20));
+    }
+    @Override protected void handledScreenTick() {
+        super.handledScreenTick();
+        if(search!=null)search.tick();
+        if(bookOpen && ++refreshTicks>=20){refreshTicks=0;filterRecipes();}
+    }
+    private int recipeAt(double mouseX,double mouseY) {
+        int dx=(int)mouseX-(x+194),dy=(int)mouseY-(y+35);
+        if(dx<0 || dy<0 || dx>=104 || dy>=130)return -1;
+        int index=page*20+(dy/26)*4+dx/26;return index<recipes.size()?index:-1;
+    }
+    @Override public boolean mouseClicked(double mouseX,double mouseY,int button) {
+        if(bookOpen && button==0) {
+            int index=recipeAt(mouseX,mouseY);
+            if(index>=0) {
+                Identifier id=recipes.get(index).getId();
+                container.sendMessage(ContainerAdvancedCraftingTable.NET_SELECT_RECIPE,buffer->buffer.writeIdentifier(id));
+                return true;
             }
         }
-
-        container.sendSetPhantomSlots(container.tile.invBlueprint, stacks);
+        return super.mouseClicked(mouseX,mouseY,button);
     }
-
-    @Override
-    protected boolean shouldAddHelpLedger() {
-        // Don't add it on the left side because it clashes with the recipe book
-        return false;
-    }
-
-    @Override
-    public void initGui() {
-        super.initGui();
-        widthTooNarrow = this.width < SIZE_X + 176;
-        if (recipeBook != null) {
-            InventoryCrafting invCraft = container.tile.getWorkbenchCrafting();
-            recipeBook.func_194303_a(width, height, mc, widthTooNarrow, invCraft);
-            guiLeft = recipeBook.updateScreenPosition(widthTooNarrow, width, xSize);
-            recipeButton =
-                new GuiButtonImage(10, guiLeft + 5, height / 2 - 90, 20, 18, 0, 168, 19, VANILLA_CRAFTING_TABLE);
-            buttonList.add(this.recipeButton);
+    @Override public boolean keyPressed(int key,int scan,int modifiers) {
+        if(search!=null && search.isFocused() && key!=256) {
+            search.keyPressed(key,scan,modifiers);return true;
         }
+        return super.keyPressed(key,scan,modifiers);
     }
-
-    @Override
-    public void updateScreen() {
-        super.updateScreen();
-        if (recipeBook != null) {
-            recipeBook.tick();
-        }
+    @Override protected boolean isClickOutsideBounds(double mouseX,double mouseY,int left,int top,int button) {
+        if(bookOpen && mouseX>=x+180 && mouseX<x+312 && mouseY>=y && mouseY<y+241)return false;
+        return super.isClickOutsideBounds(mouseX,mouseY,left,top,button);
     }
-
-    @Override
-    public void drawScreen(int mouseX, int mouseY, float partialTicks) {
-        if (recipeBook == null) {
-            super.drawScreen(mouseX, mouseY, partialTicks);
-            return;
-        }
-        if (recipeBook.isVisible() && this.widthTooNarrow) {
-            drawDefaultBackground();
-            this.drawGuiContainerBackgroundLayer(partialTicks, mouseX, mouseY);
-            recipeBook.render(mouseX, mouseY, partialTicks);
-            renderHoveredToolTip(mouseX, mouseY);
-        } else {
-            super.drawScreen(mouseX, mouseY, partialTicks);
-            recipeBook.render(mouseX, mouseY, partialTicks);
-            recipeBook.renderGhostRecipe(this.guiLeft, this.guiTop, true, partialTicks);
-        }
-
-        recipeBook.renderTooltip(this.guiLeft, this.guiTop, mouseX, mouseY);
+    @Override public boolean charTyped(char chr,int modifiers) {
+        return search!=null && search.isFocused()?search.charTyped(chr,modifiers):super.charTyped(chr,modifiers);
     }
-
-
-    @Override
-    protected void drawBackgroundLayer(float partialTicks) {
-        ICON_GUI.drawAt(mainGui.rootElement);
-
-        long target = container.tile.getTarget();
-        if (target != 0) {
-            double v = (double) container.tile.power / target;
-            ICON_PROGRESS.drawCutInside(
-                    new GuiRectangle(
-                            RECT_PROGRESS.x,
-                            (int) (RECT_PROGRESS.y + RECT_PROGRESS.height * Math.max(1 - v, 0)),
-                            RECT_PROGRESS.width,
-                            (int) Math.ceil(RECT_PROGRESS.height * Math.min(v, 1))
-                    ).offset(mainGui.rootElement)
-            );
-        }
-    }
-
-    @Override
-    protected void drawForegroundLayer() {
-        String title = I18n.format("tile." + TagManager.getTag("block.advanced_crafting_table", TagManager.EnumTagType.UNLOCALIZED_NAME) + ".name");
-        fontRenderer.drawString(title, guiLeft + (xSize - fontRenderer.getStringWidth(title)) / 2, guiTop + 5, 0x404040);
-    }
-
-    @Override
-    protected void actionPerformed(GuiButton button) throws IOException {
-        if (button == recipeButton && recipeBook != null) {
-            recipeBook.initVisuals(widthTooNarrow, container.tile.getWorkbenchCrafting());
-            recipeBook.toggleVisibility();
-            guiLeft = recipeBook.updateScreenPosition(widthTooNarrow, width, xSize);
-            recipeButton.setPosition(this.guiLeft + 5, this.height / 2 - 90);
-        }
-    }
-
-    @Override
-    protected void mouseClicked(int mouseX, int mouseY, int mouseButton) throws IOException {
-        if (recipeBook == null) {
-            super.mouseClicked(mouseX, mouseY, mouseButton);
-            return;
-        }
-        if (!recipeBook.mouseClicked(mouseX, mouseY, mouseButton)) {
-            if (!widthTooNarrow || !recipeBook.isVisible()) {
-                super.mouseClicked(mouseX, mouseY, mouseButton);
+    @Override public void drawElementBackgrounds(DrawContext context,float delta) {
+        context.drawTexture(TEXTURE,x,y,0,0,176,241);
+        int filled=(int)(70*container.getProgress());
+        context.fill(x+164,y+77-filled,x+168,y+77,0xFFFF4040);
+        if(bookOpen) {
+            context.fill(x+180,y,x+312,y+241,0xFF777777);
+            context.fill(x+182,y+2,x+310,y+239,0xFFC6C6C6);
+            for(int cell=0;cell<20 && page*20+cell<recipes.size();cell++) {
+                int sx=x+194+(cell%4)*26,sy=y+35+(cell/4)*26;
+                context.fill(sx,sy,sx+24,sy+24,0xFF999999);
+                context.drawItem(recipes.get(page*20+cell).getOutput(client.world.getRegistryManager()),sx+4,sy+4);
             }
         }
+        super.drawElementBackgrounds(context,delta);
     }
-
-    @Override
-    protected void keyTyped(char typedChar, int keyCode) throws IOException {
-        if (recipeBook == null) {
-            super.keyTyped(typedChar, keyCode);
-            return;
-        }
-        if (!recipeBook.keyPressed(typedChar, keyCode)) {
-            super.keyTyped(typedChar, keyCode);
-        }
+    @Override public void drawElementForegrounds(DrawContext context,float delta) {
+        context.drawText(textRenderer,title,x+(176-textRenderer.getWidth(title))/2,y+6,0x404040,false);
+        context.drawText(textRenderer,(container.tile.power/buildcraft.api.mj.MjAPI.MJ)+"/500 MJ",x+94,y+17,0x404040,false);
+        String credit="Remake by FelixMantra";
+        context.drawText(textRenderer,credit,x+(176-textRenderer.getWidth(credit))/2,y+141,0x404040,false);
+        if(bookOpen)context.drawText(textRenderer,(page+1)+"/"+Math.max(1,(recipes.size()+19)/20),x+234,y+223,0x404040,false);
+        super.drawElementForegrounds(context,delta);
     }
-
-    @Override
-    protected void handleMouseClick(Slot slot, int slotId, int mouseButton, ClickType type) {
-        super.handleMouseClick(slot, slotId, mouseButton, type);
-        if (recipeBook != null) {
-            recipeBook.slotClicked(slot);
+    @Override public void render(DrawContext context,int mouseX,int mouseY,float delta) {
+        super.render(context,mouseX,mouseY,delta);
+        if(bookOpen) {
+            int index=recipeAt(mouseX,mouseY);
+            if(index>=0)context.drawItemTooltip(textRenderer,recipes.get(index).getOutput(client.world.getRegistryManager()),mouseX,mouseY);
         }
-    }
-
-    @Override
-    protected boolean isPointInRegion(int rectX, int rectY, int rectWidth, int rectHeight, int pointX, int pointY) {
-        if (recipeBook == null) {
-            return super.isPointInRegion(rectX, rectY, rectWidth, rectHeight, pointX, pointY);
-        }
-        return (!widthTooNarrow || !recipeBook.isVisible())
-            && super.isPointInRegion(rectX, rectY, rectWidth, rectHeight, pointX, pointY);
-    }
-
-    @Override
-    protected boolean hasClickedOutside(int mouseX, int mouseY, int _guiLeft, int _guiTop) {
-        if (recipeBook == null) {
-            return super.hasClickedOutside(mouseX, mouseY, _guiLeft, _guiTop);
-        }
-        boolean flag =
-            mouseX < _guiLeft || mouseY < _guiTop || mouseX >= _guiLeft + xSize || mouseY >= _guiTop + this.ySize;
-        return recipeBook.hasClickedOutside(mouseX, mouseY, guiLeft, guiTop, xSize, ySize) && flag;
-    }
-
-    @Override
-    public void onGuiClosed() {
-        if (recipeBook != null) {
-            recipeBook.removed();
-        }
-        super.onGuiClosed();
-    }
-
-    // IRecipeShownListener
-
-    @Override
-    public void recipesUpdated() {
-        if (recipeBook != null) {
-            recipeBook.recipesUpdated();
-        }
-    }
-
-    @Override
-    public GuiRecipeBook func_194310_f() {
-        return recipeBook;
     }
 }

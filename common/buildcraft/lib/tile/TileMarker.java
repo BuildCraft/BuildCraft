@@ -8,7 +8,7 @@ package buildcraft.lib.tile;
 
 import java.util.List;
 
-import net.minecraft.util.EnumFacing;
+import net.minecraft.util.math.Direction;
 
 import buildcraft.api.tiles.IDebuggable;
 
@@ -17,6 +17,10 @@ import buildcraft.lib.marker.MarkerConnection;
 import buildcraft.lib.marker.MarkerSubCache;
 
 public abstract class TileMarker<C extends MarkerConnection<C>> extends TileBC_Neptune implements IDebuggable {
+    public TileMarker(net.minecraft.block.entity.BlockEntityType<?> type, net.minecraft.util.math.BlockPos pos, net.minecraft.block.BlockState state) {
+        super(type, pos, state);
+    }
+
     public abstract MarkerCache<? extends MarkerSubCache<C>> getCache();
 
     public MarkerSubCache<C> getLocalCache() {
@@ -40,13 +44,8 @@ public abstract class TileMarker<C extends MarkerConnection<C>> extends TileBC_N
     @Override
     public void onChunkUnload() {
         super.onChunkUnload();
-        getLocalCache().unloadMarker(getPos());
-    }
-
-    @Override
-    public void invalidate() {
-        super.invalidate();
-        // getLocalCache().removeMarker(getPos());
+        // A block removal may have already removed membership before Fabric's unload event.
+        if (getLocalCache().hasLoadedOrUnloadedMarker(getPos())) getLocalCache().unloadMarker(getPos());
     }
 
     @Override
@@ -63,7 +62,7 @@ public abstract class TileMarker<C extends MarkerConnection<C>> extends TileBC_N
     }
 
     @Override
-    public void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
+    public void getDebugInfo(List<String> left, List<String> right, Direction side) {
         C current = getCurrentConnection();
         MarkerSubCache<C> cache = getLocalCache();
         left.add("Exists = " + (cache.getMarker(getPos()) == this));

@@ -1,21 +1,24 @@
-/* Copyright (c) 2016 SpaceToad and the BuildCraft team
- * 
+/*
+ * Copyright (c) 2016 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
+ */
 package buildcraft.energy.tile;
 
 import java.util.List;
 
 import javax.annotation.Nonnull;
 
-import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.entity.BlockEntityType;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.tileentity.TileEntityFurnace;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.EnumHand;
-
-import net.minecraftforge.items.IItemHandlerModifiable;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.Hand;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
 
 import buildcraft.api.core.EnumPipePart;
 import buildcraft.api.enums.EnumPowerStage;
@@ -35,9 +38,6 @@ import buildcraft.energy.BCEnergyGuis;
 public class TileEngineStone_BC8 extends TileEngineBase_BC8 {
     private static final long MAX_OUTPUT = MjAPI.MJ;
     private static final long MIN_OUTPUT = MAX_OUTPUT / 3;
-    // private static final long TARGET_OUTPUT = 0.375f;
-    private static final float kp = 1f;
-    private static final float ki = 0.05f;
     private static final long eLimit = (MAX_OUTPUT - MIN_OUTPUT) * 20;
 
     public final DeltaInt deltaFuelLeft = deltaManager.addDelta("fuel_left", EnumNetworkVisibility.GUI_ONLY);
@@ -47,52 +47,40 @@ public class TileEngineStone_BC8 extends TileEngineBase_BC8 {
     int totalBurnTime = 0;
     long esum = 0;
 
-    private boolean isForceInserting = false;
-
-    public TileEngineStone_BC8() {
+    public TileEngineStone_BC8(BlockEntityType<?> type, BlockPos pos, BlockState state) {
+        super(type, pos, state);
         invFuel = itemManager.addInvHandler("fuel", 1, this::isValidFuel, EnumAccess.BOTH, EnumPipePart.VALUES);
     }
 
     private boolean isValidFuel(int slot, ItemStack stack) {
-        // Always allow inserting container items if they aren't fuel
-        return isForceInserting || getItemBurnTime(stack) > 0;
+        return getItemBurnTime(stack) > 0;
     }
 
-    // TileEntity overrides
+    // BlockEntity overrides
 
     @Override
-    public void readFromNBT(NBTTagCompound nbt) {
+    public void readFromNBT(NbtCompound nbt) {
         super.readFromNBT(nbt);
-        burnTime = nbt.getInteger("burnTime");
-        totalBurnTime = nbt.getInteger("totalBurnTime");
-        esum = nbt.getLong("esum");
+        totalBurnTime = Math.max(0, nbt.getInt("totalBurnTime"));
+        burnTime = Math.max(0, Math.min(totalBurnTime, nbt.getInt("burnTime")));
+        esum = clamp(nbt.getLong("esum"), -eLimit, eLimit);
     }
 
     @Override
-    public NBTTagCompound writeToNBT(NBTTagCompound nbt) {
-        super.writeToNBT(nbt);
-        nbt.setInteger("burnTime", burnTime);
-        nbt.setInteger("totalBurnTime", totalBurnTime);
-        nbt.setLong("esum", esum);
-        return nbt;
-    }
-
-    @Override
-    protected void onSlotChange(IItemHandlerModifiable handler, int slot, @Nonnull ItemStack before,
-        @Nonnull ItemStack after) {
-        if (handler == invFuel) {
-            if (isForceInserting && after.isEmpty()) {
-                isForceInserting = false;
-            }
-        }
+    public void writeNbt(NbtCompound nbt) {
+        super.writeNbt(nbt);
+        nbt.putInt("burnTime", burnTime);
+        nbt.putInt("totalBurnTime", totalBurnTime);
+        nbt.putLong("esum", esum);
     }
 
     // Engine overrides
 
     @Override
-    public boolean onActivated(EntityPlayer player, EnumHand hand, EnumFacing side, float hitX, float hitY,
-        float hitZ) {
-        if (!world.isRemote) {
+    public boolean onActivated(PlayerEntity player, Hand hand, Direction side, float hitX, float hitY, float hitZ) {
+        if (!canInteractWith(player) || buildcraft.lib.misc.EntityUtil.getWrenchHand(player) != null
+            || player.getStackInHand(hand).getItem() instanceof buildcraft.api.transport.pipe.IItemPipe) return false;
+        if (!world.isClient) {
             BCEnergyGuis.ENGINE_STONE.openGUI(player, getPos());
         }
         return true;
@@ -115,12 +103,13 @@ public class TileEngineStone_BC8 extends TileEngineBase_BC8 {
         if (burnTime > 0) {
             burnTime--;
             if (getPowerStage() != EnumPowerStage.OVERHEAT) {
-                // this seems wrong...
-                long output = getCurrentOutput();
-                currentOutput = output; // Comment out for constant power
+                long e = 3 * getMaxPower() / 8 - power;
+                esum = clamp(esum + e, -eLimit, eLimit);
+                long output = clamp(e + esum / 20, MIN_OUTPUT, MAX_OUTPUT);
+                currentOutput = output;
                 addPower(output);
             }
-        }
+        } else currentOutput = 0;
     }
 
     @Override
@@ -133,26 +122,22 @@ public class TileEngineStone_BC8 extends TileEngineBase_BC8 {
                 deltaFuelLeft.addDelta(0, totalBurnTime, -100);
 
                 ItemStack fuel = invFuel.extractItem(0, 1, false);
-                ItemStack container = fuel.getItem().getContainerItem(fuel);
+                ItemStack container = fuel.getRecipeRemainder();
                 if (!container.isEmpty()) {
                     if (invFuel.getStackInSlot(0).isEmpty()) {
-                        isForceInserting = false;
-                        ItemStack leftover = invFuel.insert(container, false, false);
-                        if (!leftover.isEmpty()) {
-                            isForceInserting = true;
-                            invFuel.setStackInSlot(0, leftover);
-                        }
+                        // Internal replacement may store a non-fuel remainder; external insertion
+                        // still uses the fuel filter and cannot put arbitrary items in this slot.
+                        invFuel.setStackInSlot(0, container);
                     } else {
-                        // Not good!
-                        InventoryUtil.addToBestAcceptor(getWorld(), getPos(), null, container);
+                        InventoryUtil.drop(world, getPos(), container);
                     }
                 }
             }
         }
     }
 
-    private static int getItemBurnTime(ItemStack itemstack) {
-        return TileEntityFurnace.getItemBurnTime(itemstack);
+    private static int getItemBurnTime(ItemStack stack) {
+        return buildcraft.lib.engine.SolidFuelBurner.burnTime(stack);
     }
 
     @Override
@@ -177,13 +162,7 @@ public class TileEngineStone_BC8 extends TileEngineBase_BC8 {
 
     @Override
     public long getCurrentOutput() {
-        // double e = 0.375 * getMaxEnergy() - energy;
-        // esum = MathUtils.clamp(esum + e, -eLimit, eLimit);
-        // return MathUtils.clamp(e * 1 + esum * 0.05, MIN_OUTPUT, MAX_OUTPUT);
-
-        long e = 3 * getMaxPower() / 8 - power;
-        esum = clamp(esum + e, -eLimit, eLimit);
-        return clamp(e + esum / 20, MIN_OUTPUT, MAX_OUTPUT);
+        return currentOutput;
     }
 
     private static long clamp(long val, long min, long max) {
@@ -191,7 +170,7 @@ public class TileEngineStone_BC8 extends TileEngineBase_BC8 {
     }
 
     @Override
-    public void getDebugInfo(List<String> left, List<String> right, EnumFacing side) {
+    public void getDebugInfo(List<String> left, List<String> right, Direction side) {
         super.getDebugInfo(left, right, side);
         left.add("esum = " + MjAPI.formatMj(esum) + " M");
         long e = 3 * getMaxPower() / 8 - power;

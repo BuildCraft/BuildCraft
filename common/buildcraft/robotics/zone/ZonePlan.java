@@ -16,8 +16,8 @@ import javax.vecmath.Point2i;
 
 import com.google.common.collect.ImmutableList;
 
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.network.PacketBuffer;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.network.PacketByteBuf;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.util.math.Vec3d;
@@ -27,6 +27,7 @@ import buildcraft.api.core.IZone;
 import buildcraft.lib.misc.NBTUtilBC;
 
 public class ZonePlan implements IZone {
+    public static final int MAX_CHUNKS = 4096;
     private final HashMap<ChunkPos, ZoneChunk> chunkMapping = new HashMap<>();
 
     public ZonePlan() {}
@@ -59,6 +60,7 @@ public class ZonePlan implements IZone {
 
         if (!chunkMapping.containsKey(chunkId)) {
             if (val) {
+                if (chunkMapping.size() >= MAX_CHUNKS) throw new IllegalArgumentException("Zone has too many chunks");
                 property = new ZoneChunk();
                 chunkMapping.put(chunkId, property);
             } else {
@@ -77,24 +79,16 @@ public class ZonePlan implements IZone {
 
     public List<Point2i> getAll() {
         ImmutableList.Builder<Point2i> builder = ImmutableList.builder();
-        for (int zChunk = 0; zChunk < 16; zChunk++) {
-            for (int xChunk = 0; xChunk < 16; xChunk++) {
-                if (get(xChunk, zChunk)) {
-                    builder.add(new Point2i(xChunk, zChunk));
-                }
-            }
-        }
         chunkMapping.forEach((chunkPos, zoneChunk) -> {
-            List<Point2i> zoneChunkAll = zoneChunk.getAll();
-            zoneChunkAll.forEach(p -> p.add(new Point2i(chunkPos.getXStart(), chunkPos.getZStart())));
-            builder.addAll(zoneChunkAll);
+            zoneChunk.getAll().forEach(p -> builder.add(
+                new Point2i(p.x + chunkPos.getStartX(), p.y + chunkPos.getStartZ())));
         });
         return builder.build();
     }
 
     public ZonePlan getWithOffset(int offsetX, int offsetY) {
         ZonePlan zonePlan = new ZonePlan();
-        getAll().forEach(p -> zonePlan.set(p.x + offsetX, p.y + offsetY, true));
+        getAll().forEach(p -> zonePlan.set(Math.addExact(p.x, offsetX), Math.addExact(p.y, offsetY), true));
         return zonePlan;
     }
 
@@ -110,35 +104,38 @@ public class ZonePlan implements IZone {
         return chunkMapping;
     }
 
-    public void writeToNBT(NBTTagCompound nbt) {
-        nbt.setTag(
+    public void writeToNBT(NbtCompound nbt) {
+        nbt.put(
                 "chunkMapping",
                 NBTUtilBC.writeCompoundList(
                         chunkMapping.entrySet().stream()
                                 .map(entry -> {
-                                    NBTTagCompound zoneChunkTag = new NBTTagCompound();
+                                    NbtCompound zoneChunkTag = new NbtCompound();
                                     entry.getValue().writeToNBT(zoneChunkTag);
-                                    zoneChunkTag.setInteger("chunkX", entry.getKey().x);
-                                    zoneChunkTag.setInteger("chunkZ", entry.getKey().z);
+                                    zoneChunkTag.putInt("chunkX", entry.getKey().x);
+                                    zoneChunkTag.putInt("chunkZ", entry.getKey().z);
                                     return zoneChunkTag;
                                 })
                 )
         );
     }
 
-    public void readFromNBT(NBTTagCompound nbt) {
-        NBTUtilBC.readCompoundList(nbt.getTag("chunkMapping"))
+    public void readFromNBT(NbtCompound nbt) {
+        var list = nbt.get("chunkMapping");
+        if (list != null && (!(list instanceof net.minecraft.nbt.NbtList entries)
+            || entries.size() > MAX_CHUNKS || !entries.isEmpty() && entries.getHeldType() != net.minecraft.nbt.NbtElement.COMPOUND_TYPE))
+            throw new IllegalArgumentException("Invalid zone chunk list");
+        var replacement = new HashMap<ChunkPos, ZoneChunk>();
+        NBTUtilBC.readCompoundList(list)
                 .forEach(zoneChunkTag -> {
                     ZoneChunk chunk = new ZoneChunk();
                     chunk.readFromNBT(zoneChunkTag);
-                    chunkMapping.put(
-                            new ChunkPos(
-                                    zoneChunkTag.getInteger("chunkX"),
-                                    zoneChunkTag.getInteger("chunkZ")
-                            ),
-                            chunk
-                    );
+                    var pos = checkedChunk(zoneChunkTag.getInt("chunkX"), zoneChunkTag.getInt("chunkZ"));
+                    if (replacement.put(pos, chunk) != null) throw new IllegalArgumentException("Duplicate zone chunk");
                 });
+        replacement.values().removeIf(ZoneChunk::isEmpty);
+        chunkMapping.clear();
+        chunkMapping.putAll(replacement);
     }
 
     @Override
@@ -151,13 +148,11 @@ public class ZonePlan implements IZone {
         double maxSqrDistance = Double.MAX_VALUE;
 
         for (Map.Entry<ChunkPos, ZoneChunk> e : chunkMapping.entrySet()) {
-            double dx = (e.getKey().x << 4 + 8) - index.getX();
-            double dz = (e.getKey().z << 4 + 8) - index.getZ();
-
-            double sqrDistance = dx * dx + dz * dz;
-
-            if (sqrDistance < maxSqrDistance) {
-                maxSqrDistance = sqrDistance;
+            for (var cell : e.getValue().getAll()) {
+                double dx = (double) e.getKey().getStartX() + cell.x - index.getX();
+                double dz = (double) e.getKey().getStartZ() + cell.y - index.getZ();
+                maxSqrDistance = Math.min(maxSqrDistance, dx * dx + dz * dz);
+                if (maxSqrDistance == 0) return 0;
             }
         }
 
@@ -195,19 +190,30 @@ public class ZonePlan implements IZone {
         return null;
     }
 
-    public ZonePlan readFromByteBuf(PacketBuffer buf) {
-        chunkMapping.clear();
+    public ZonePlan readFromByteBuf(PacketByteBuf buf) {
         int size = buf.readInt();
+        if (size < 0 || size > MAX_CHUNKS) throw new IllegalArgumentException("Invalid zone chunk count");
+        var replacement = new HashMap<ChunkPos, ZoneChunk>();
         for (int i = 0; i < size; i++) {
-            ChunkPos key = new ChunkPos(buf.readInt(), buf.readInt());
+            ChunkPos key = checkedChunk(buf.readInt(), buf.readInt());
             ZoneChunk value = new ZoneChunk();
             value.readFromByteBuf(buf);
-            chunkMapping.put(key, value);
+            if (replacement.put(key, value) != null) throw new IllegalArgumentException("Duplicate zone chunk");
         }
+        replacement.values().removeIf(ZoneChunk::isEmpty);
+        chunkMapping.clear();
+        chunkMapping.putAll(replacement);
         return this;
     }
 
-    public void writeToByteBuf(PacketBuffer buf) {
+    private static ChunkPos checkedChunk(int x, int z) {
+        if (x < (Integer.MIN_VALUE >> 4) || x > (Integer.MAX_VALUE >> 4)
+            || z < (Integer.MIN_VALUE >> 4) || z > (Integer.MAX_VALUE >> 4))
+            throw new IllegalArgumentException("Zone chunk coordinate overflow");
+        return new ChunkPos(x, z);
+    }
+
+    public void writeToByteBuf(PacketByteBuf buf) {
         buf.writeInt(chunkMapping.size());
         for (Map.Entry<ChunkPos, ZoneChunk> e : chunkMapping.entrySet()) {
             buf.writeInt(e.getKey().x);

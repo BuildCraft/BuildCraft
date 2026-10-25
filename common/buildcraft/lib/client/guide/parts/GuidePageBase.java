@@ -50,7 +50,7 @@ public abstract class GuidePageBase extends GuidePart {
                 }
             }
 
-            for (int g = 1; g < gap; g++) {
+            for (int g = 0; g < gap; g++) {
                 lastChapterAtLevel.add(null);
             }
             lastChapterAtLevel.add(chapter);
@@ -120,7 +120,7 @@ public abstract class GuidePageBase extends GuidePart {
     }
 
     /** Called when the {@link GuideManager} is reloaded.
-     * 
+     *
      * @return A page that can be shown and is valid after the reload, or null if this page cannot continue through a
      *         reload. */
     @Nullable
@@ -146,6 +146,7 @@ public abstract class GuidePageBase extends GuidePart {
     }
 
     public void renderFirstPage(int x, int y, int width, int height) {
+        if (numPages < 0) renderPage(x, y, width, height, -1);
         renderPage(x, y, width, height, index);
     }
 
@@ -154,6 +155,7 @@ public abstract class GuidePageBase extends GuidePart {
     }
 
     protected void renderPage(int x, int y, int width, int height, int index) {
+        if (index < 0) return;
         // Even => first page, draw page back button and first page index
         if (index % 2 == 0) {
             // Back page button

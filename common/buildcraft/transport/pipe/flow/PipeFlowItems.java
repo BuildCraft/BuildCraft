@@ -2,6 +2,8 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
 
 package buildcraft.transport.pipe.flow;
@@ -11,28 +13,28 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.function.Supplier;
+import java.util.Set;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableList;
 
-import net.minecraft.entity.item.EntityItem;
-import net.minecraft.item.EnumDyeColor;
-import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.nbt.NBTTagList;
-import net.minecraft.network.PacketBuffer;
-import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.NonNullList;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.world.World;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
 
-import net.minecraftforge.common.capabilities.Capability;
-import net.minecraftforge.common.util.Constants;
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
+import net.minecraft.entity.ItemEntity;
+import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.nbt.NbtElement;
+import net.minecraft.nbt.NbtList;
+import net.minecraft.network.PacketByteBuf;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.util.DyeColor;
+import net.minecraft.util.collection.DefaultedList;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.world.World;
 
 import buildcraft.api.core.IStackFilter;
 import buildcraft.api.inventory.IItemTransactor;
@@ -41,7 +43,6 @@ import buildcraft.api.transport.pipe.IFlowItems;
 import buildcraft.api.transport.pipe.IPipe;
 import buildcraft.api.transport.pipe.IPipe.ConnectedType;
 import buildcraft.api.transport.pipe.IPipeHolder;
-import buildcraft.api.transport.pipe.PipeApi;
 import buildcraft.api.transport.pipe.PipeEventHandler;
 import buildcraft.api.transport.pipe.PipeEventItem;
 import buildcraft.api.transport.pipe.PipeEventStatement;
@@ -49,7 +50,6 @@ import buildcraft.api.transport.pipe.PipeFlow;
 
 import buildcraft.lib.inventory.ItemTransactorHelper;
 import buildcraft.lib.inventory.NoSpaceTransactor;
-import buildcraft.lib.misc.CapUtil;
 import buildcraft.lib.misc.MessageUtil;
 import buildcraft.lib.misc.StackUtil;
 import buildcraft.lib.misc.data.DelayedList;
@@ -58,7 +58,6 @@ import buildcraft.lib.net.cache.BuildCraftObjectCaches;
 
 import buildcraft.transport.BCTransportStatements;
 import buildcraft.transport.net.MessageMultiPipeItem.TravellingItemData;
-import buildcraft.transport.net.PipeItemMessageQueue;
 import buildcraft.transport.pipe.behaviour.PipeBehaviourStone;
 
 public final class PipeFlowItems extends PipeFlow implements IFlowItems {
@@ -67,17 +66,43 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
 
     private final DelayedList<TravellingItem> items = new DelayedList<>();
     private final List<ItemStack> postDropCache = new ArrayList<>();
+    private boolean needsTimeBase;
+    private PipeItemStorage nativeStorage;
+
+    private record PendingExtraction(ItemStack stack,DyeColor colour,Direction from) {}
+    private final List<PendingExtraction> pendingExtractions=new ArrayList<>();
+    private final net.fabricmc.fabric.api.transfer.v1.transaction.base.SnapshotParticipant<List<PendingExtraction>> extractionSnapshots=new net.fabricmc.fabric.api.transfer.v1.transaction.base.SnapshotParticipant<>() {
+        @Override protected List<PendingExtraction> createSnapshot(){return List.copyOf(pendingExtractions);}
+        @Override protected void readSnapshot(List<PendingExtraction> state){pendingExtractions.clear();pendingExtractions.addAll(state);}
+        @Override protected void onFinalCommit(){
+            var committed=List.copyOf(pendingExtractions);pendingExtractions.clear();
+            for(var entry:committed)insertItemEvents(entry.stack(),entry.colour(),EXTRACT_SPEED,entry.from());
+            pipe.getHolder().getPipeTile().markDirty();
+        }
+    };
+
+    public net.fabricmc.fabric.api.transfer.v1.storage.Storage<net.fabricmc.fabric.api.transfer.v1.item.ItemVariant> getStorage(Direction face) {
+        if (!(pipe.getHolder() instanceof buildcraft.transport.tile.TilePipeHolder holder)) return null;
+        if (nativeStorage == null) nativeStorage = new PipeItemStorage(holder, this);
+        return nativeStorage.side(face);
+    }
+
+    void commitAutomationInsert(ItemStack stack, Direction face) {
+        insertItemEvents(stack, null, EXTRACT_SPEED, face);
+    }
 
     public PipeFlowItems(IPipe pipe) {
         super(pipe);
     }
 
-    public PipeFlowItems(IPipe pipe, NBTTagCompound nbt) {
+    public PipeFlowItems(IPipe pipe, NbtCompound nbt) {
         super(pipe, nbt);
-        NBTTagList list = nbt.getTagList("items", Constants.NBT.TAG_COMPOUND);
-        long tickNow = pipe.getHolder().getPipeWorld().getTotalWorldTime();
-        for (int i = 0; i < list.tagCount(); i++) {
-            TravellingItem item = new TravellingItem(list.getCompoundTagAt(i), tickNow);
+        NbtList list = nbt.getList("items", NbtElement.COMPOUND_TYPE);
+        World world = pipe.getHolder().getPipeWorld();
+        needsTimeBase = world == null;
+        long tickNow = needsTimeBase ? 0 : world.getTime();
+        for (int i = 0; i < list.size(); i++) {
+            TravellingItem item = new TravellingItem(list.getCompound(i), tickNow);
             if (!item.stack.isEmpty()) {
                 items.add(item.getCurrentDelay(tickNow), item);
             }
@@ -85,37 +110,83 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
     }
 
     @Override
-    public NBTTagCompound writeToNbt() {
-        NBTTagCompound nbt = super.writeToNbt();
+    public NbtCompound writeToNbt() {
+        NbtCompound nbt = super.writeToNbt();
         List<List<TravellingItem>> allItems = items.getAllElements();
-        NBTTagList list = new NBTTagList();
+        NbtList list = new NbtList();
 
-        long tickNow = pipe.getHolder().getPipeWorld().getTotalWorldTime();
+        World world = pipe.getHolder().getPipeWorld();
+        long tickNow = world == null || needsTimeBase ? 0 : world.getTime();
         for (List<TravellingItem> l : allItems) {
             for (TravellingItem item : l) {
-                list.appendTag(item.writeToNbt(tickNow));
+                list.add(item.writeToNbt(tickNow));
             }
         }
-        nbt.setTag("items", list);
+        nbt.put("items", list);
         return nbt;
     }
 
     // Network
 
+    private static final int MAX_RENDER_ITEMS = 512, MAX_RENDER_DELAY = 4096;
+
+    @Override public void writePayload(int id, PacketByteBuf output, EnvType side) {
+        if (side != EnvType.SERVER || (id != NET_ID_FULL_STATE && id != NET_ID_UPDATE)) return;
+        PacketBufferBC buffer = PacketBufferBC.asPacketBufferBc(output);
+        var visible = items.getAllElements().stream().flatMap(List::stream).limit(MAX_RENDER_ITEMS).toList();
+        buffer.writeVarInt(visible.size());
+        long now = needsTimeBase ? 0 : pipe.getHolder().getPipeWorld().getTime();
+        for (var item : visible) {
+            buffer.writeVarInt(BuildCraftObjectCaches.storeItemStack(item.stack));
+            buffer.writeVarInt(item.stack.getCount());
+            buffer.writeBoolean(item.toCenter);
+            buffer.writeByte((item.side == null ? Direction.UP : item.side).ordinal());
+            buffer.writeByte(item.colour == null ? 0 : item.colour.getId() + 1);
+            int duration = Math.max(1, Math.min(MAX_RENDER_DELAY, item.timeToDest));
+            buffer.writeVarInt(duration);
+            buffer.writeVarInt((int) Math.max(0, Math.min(duration, item.tickFinished - now)));
+        }
+    }
+
     @Override
-    public void readPayload(int id, PacketBuffer bufIn, Side msgSide) throws IOException {
+    public void readPayload(int id, PacketByteBuf bufIn, EnvType msgSide) throws IOException {
         PacketBufferBC buffer = PacketBufferBC.asPacketBufferBc(bufIn);
-        if (msgSide == Side.CLIENT) {
+        if (msgSide == EnvType.CLIENT) {
+            if (id == NET_ID_FULL_STATE || id == NET_ID_UPDATE) {
+                int count = buffer.readVarInt();
+                if (count < 0 || count > MAX_RENDER_ITEMS) throw new IOException("Invalid travelling item count: " + count);
+                items.clear();
+                long now = pipe.getHolder().getPipeWorld().getTime();
+                for (int i = 0; i < count; i++) {
+                    int stackId = buffer.readVarInt(), amount = buffer.readVarInt();
+                    if (stackId < 0 || amount < 1 || amount > 65535) throw new IOException("Invalid travelling item stack");
+                    var item = new TravellingItem(BuildCraftObjectCaches.retrieveItemStack(stackId), amount);
+                    item.toCenter = buffer.readBoolean();
+                    int direction = buffer.readUnsignedByte();
+                    if (direction >= Direction.values().length) throw new IOException("Invalid travelling item direction");
+                    item.side = Direction.values()[direction];
+                    int colour = buffer.readUnsignedByte();
+                    if (colour > 16) throw new IOException("Invalid pipe dye colour");
+                    item.colour = colour == 0 ? null : DyeColor.byId(colour - 1);
+                    int duration = buffer.readVarInt(), remaining = buffer.readVarInt();
+                    if (duration < 1 || duration > MAX_RENDER_DELAY || remaining < 0 || remaining > duration)
+                        throw new IOException("Invalid travelling item timing");
+                    item.timeToDest = duration;
+                    item.tickFinished = now + remaining;
+                    item.tickStarted = item.tickFinished - duration;
+                    items.add(remaining + 1, item);
+                }
+            }
             if (id == NET_CREATE_ITEM) {
                 int stackId = buffer.readInt();
                 Supplier<ItemStack> link = BuildCraftObjectCaches.retrieveItemStack(stackId);
                 int count = buffer.readUnsignedShort();
                 TravellingItem item = new TravellingItem(link, count);
                 item.toCenter = buffer.readBoolean();
-                item.side = buffer.readEnumValue(EnumFacing.class);
-                item.colour = MessageUtil.readEnumOrNull(buffer, EnumDyeColor.class);
+                item.side = buffer.readEnumValue(Direction.class);
+                item.colour = MessageUtil.readEnumOrNull(buffer, DyeColor.class);
                 item.timeToDest = buffer.readUnsignedShort();
-                item.tickStarted = pipe.getHolder().getPipeWorld().getTotalWorldTime() + 1;
+                item.tickStarted = pipe.getHolder().getPipeWorld().getTime() + 1;
                 item.tickFinished = item.tickStarted + item.timeToDest;
                 items.add(item.timeToDest + 1, item);
             }
@@ -137,31 +208,18 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         item.side = data.side;
         item.colour = data.colour;
         item.timeToDest = data.timeToDest;
-        item.tickStarted = pipe.getHolder().getPipeWorld().getTotalWorldTime() + 1;
+        item.tickStarted = pipe.getHolder().getPipeWorld().getTime() + 1;
         item.tickFinished = item.tickStarted + item.timeToDest;
         items.add(item.timeToDest + 1, item);
     }
 
     void sendItemDataToClient(TravellingItem item) {
-        final int stackId = BuildCraftObjectCaches.storeItemStack(item.stack);
-        // sendCustomPayload(NET_CREATE_ITEM, (buffer) -> {
-        // PacketBufferBC buf = PacketBufferBC.asPacketBufferBc(buffer);
-        // buf.writeInt(stackId);
-        // buf.writeShort(item.stack.getCount());
-        // buf.writeBoolean(item.toCenter);
-        // buf.writeEnumValue(item.side);
-        // MessageUtil.writeEnumOrNull(buf, item.colour);
-        // buf.writeShort(item.timeToDest > Short.MAX_VALUE ? Short.MAX_VALUE : item.timeToDest);
-        // });
-        PipeItemMessageQueue.appendTravellingItem(
-            pipe.getHolder().getPipeWorld(), pipe.getHolder().getPipePos(), stackId, (byte) item.stack.getCount(),
-            item.toCenter, item.side, item.colour, item.timeToDest > Byte.MAX_VALUE ? Byte.MAX_VALUE
-                : (byte) item.timeToDest
-        );
+        // One authoritative snapshot per changed pipe/tick also updates merged stacks and removes old legs.
+        pipe.getHolder().scheduleNetworkUpdate(IPipeHolder.PipeMessageReceiver.FLOW);
     }
 
     @Override
-    public void addDrops(NonNullList<ItemStack> toDrop, int fortune) {
+    public void addDrops(List<ItemStack> toDrop, int fortune) {
         super.addDrops(toDrop, fortune);
         for (List<TravellingItem> list : items.getAllElements()) {
             for (TravellingItem item : list) {
@@ -175,15 +233,15 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
     // IFlowItems
 
     @Override
-    public int tryExtractItems(int count, EnumFacing from, EnumDyeColor colour, IStackFilter filter, boolean simulate) {
-        if (pipe.getHolder().getPipeWorld().isRemote) {
+    public int tryExtractItems(int count, Direction from, DyeColor colour, IStackFilter filter, boolean simulate) {
+        if (pipe.getHolder().getPipeWorld().isClient) {
             throw new IllegalStateException("Cannot extract items on the client side!");
         }
         if (from == null) {
             return 0;
         }
 
-        TileEntity tile = pipe.getConnectedTile(from);
+        BlockEntity tile = pipe.getConnectedTile(from);
         IItemTransactor trans = ItemTransactorHelper.getTransactor(tile, from.getOpposite());
 
         ItemStack possible = trans.extract(filter, 1, count, true);
@@ -191,9 +249,9 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         if (possible.isEmpty()) {
             return 0;
         }
-        if (possible.getCount() > possible.getMaxStackSize()) {
-            possible.setCount(possible.getMaxStackSize());
-            count = possible.getMaxStackSize();
+        if (possible.getCount() > possible.getMaxCount()) {
+            possible.setCount(possible.getMaxCount());
+            count = possible.getMaxCount();
         }
 
         IPipeHolder holder = pipe.getHolder();
@@ -214,24 +272,29 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         }
 
         if (!simulate) {
-            insertItemEvents(stack, colour, EXTRACT_SPEED, from);
+            var transaction=net.fabricmc.fabric.api.transfer.v1.transaction.Transaction.getCurrentUnsafe();
+            if(transaction==null)insertItemEvents(stack, colour, EXTRACT_SPEED, from);
+            else {
+                extractionSnapshots.updateSnapshots(transaction);
+                pendingExtractions.add(new PendingExtraction(stack.copy(),colour,from));
+            }
         }
 
         return count;
     }
 
     @Override
-    public void sendPhantomItem(ItemStack stack, EnumFacing from, EnumFacing to, EnumDyeColor colour) {
+    public void sendPhantomItem(ItemStack stack, Direction from, Direction to, DyeColor colour) {
         if (from == null && to == null) {
             return;
         }
-        EnumFacing face0, face1, face2;
+        Direction face0, face1, face2;
         boolean twoItems = from != null && to != null;
         face0 = from;
         face1 = from == null ? to : null;
         face2 = to;
 
-        long now = pipe.getHolder().getPipeWorld().getTotalWorldTime();
+        long now = resolveTimeBase(pipe.getHolder().getPipeWorld());
 
         TravellingItem firstItem = new TravellingItem(stack);
         firstItem.isPhantom = true;
@@ -259,32 +322,45 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
     // PipeFlow
 
     @Override
-    public <T> T getCapability(@Nonnull Capability<T> capability, EnumFacing facing) {
-        if (capability == PipeApi.CAP_INJECTABLE) {
-            return PipeApi.CAP_INJECTABLE.cast(this);
-        } else if (capability == CapUtil.CAP_ITEM_TRANSACTOR) {
-            return CapUtil.CAP_ITEM_TRANSACTOR.cast(ItemTransactorHelper.wrapInjectable(this, facing));
-        } else {
-            return super.getCapability(capability, facing);
-        }
+    public <T> T getCapability(@Nonnull Object capability, Direction facing) {
+        // STUB(R.Chen): full implementation in Phase 4F.
+        // The original routed PipeApi.CAP_INJECTABLE → this and CapUtil.CAP_ITEM_TRANSACTOR →
+        // ItemTransactorHelper.wrapInjectable(this, facing). Both depend on the Forge Capability
+        // system (CapUtil + Capability#cast), which has no Fabric equivalent and is replaced by
+        // BlockApiLookup wiring in Phase 4F — the same deferral as PipeFlow#getCapability and Pipe.
+        return super.getCapability(capability, facing);
     }
 
     @Override
-    public boolean canConnect(EnumFacing face, PipeFlow other) {
+    public boolean canConnect(Direction face, PipeFlow other) {
         return other instanceof IFlowItems;
     }
 
     @Override
-    public boolean canConnect(EnumFacing face, TileEntity oTile) {
+    public boolean canConnect(Direction face, BlockEntity oTile) {
         return ItemTransactorHelper.getTransactor(oTile, face.getOpposite()) != NoSpaceTransactor.INSTANCE;
+    }
+
+    /** Attach saved relative timings before mixing in newly inserted absolute-world timings. */
+    private long resolveTimeBase(World world) {
+        if (needsTimeBase) {
+            for (var group : items.getAllElements()) for (var item : group) {
+                item.tickStarted += world.getTime();
+                item.tickFinished += world.getTime();
+            }
+            needsTimeBase = false;
+        }
+        return world.getTime();
     }
 
     @Override
     public void onTick() {
         World world = pipe.getHolder().getPipeWorld();
+        resolveTimeBase(world);
 
         List<TravellingItem> toTick = items.advance();
-        long currentTime = world.getTotalWorldTime();
+        if (!world.isClient && !toTick.isEmpty()) pipe.getHolder().scheduleNetworkUpdate(IPipeHolder.PipeMessageReceiver.FLOW);
+        long currentTime = world.getTime();
 
         for (TravellingItem item : toTick) {
             if (item.tickFinished > currentTime) {
@@ -296,7 +372,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
                 postDropCache.add(item.stack);
                 continue;
             }
-            if (world.isRemote) {
+            if (world.isClient) {
                 // TODO: Client item advancing/intelligent stuffs
                 continue;
             }
@@ -327,14 +403,14 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
             holder, this, reachCenter.colour, reachCenter.from, reachCenter.getStack()
         );
         sideCheck.disallow(reachCenter.from);
-        for (EnumFacing face : EnumFacing.VALUES) {
+        for (Direction face : Direction.values()) {
             if (item.tried.contains(face) || !pipe.isConnected(face)) {
                 sideCheck.disallow(face);
             }
         }
         holder.fireEvent(sideCheck);
 
-        List<EnumSet<EnumFacing>> order = sideCheck.getOrder();
+        List<EnumSet<Direction>> order = sideCheck.getOrder();
         if (order.isEmpty()) {
             PipeEventItem.TryBounce tryBounce = new PipeEventItem.TryBounce(
                 holder, this, reachCenter.colour, reachCenter.from, reachCenter.getStack()
@@ -359,7 +435,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         holder.fireEvent(findDest);
 
         World world = holder.getPipeWorld();
-        long now = world.getTotalWorldTime();
+        long now = world.getTime();
         for (PipeEventItem.ItemEntry itemEntry : findDest.items) {
             if (itemEntry.stack.isEmpty()) {
                 continue;
@@ -388,7 +464,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
                 }
             }
 
-            List<EnumFacing> destinations = itemEntry.to;
+            List<Direction> destinations = itemEntry.to;
             if (destinations == null || destinations.size() == 0) {
                 destinations = findDest.generateRandomOrder();
             }
@@ -420,7 +496,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         }
         if (pipe.isConnected(item.side)) {
             ConnectedType type = pipe.getConnectedType(item.side);
-            EnumFacing oppositeSide = item.side.getOpposite();
+            Direction oppositeSide = item.side.getOpposite();
             switch (type) {
                 case PIPE: {
                     IPipe oPipe = pipe.getConnectedPipe(item.side);
@@ -434,7 +510,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
                         excess = oFlow.injectItem(excess.copy(), true, oppositeSide, item.colour, item.speed);
 
                         if (!excess.isEmpty()) {
-                            before.shrink(excess.getCount());
+                            before.decrement(excess.getCount());
                         }
 
                         excess = fireEventEjectIntoPipe(oFlow, item.side, before, excess);
@@ -442,7 +518,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
                     break;
                 }
                 case TILE: {
-                    TileEntity tile = pipe.getConnectedTile(item.side);
+                    BlockEntity tile = pipe.getConnectedTile(item.side);
                     IInjectable injectable = ItemTransactorHelper.getInjectable(tile, oppositeSide);
                     ItemStack before = excess;
                     excess = injectable.injectItem(excess.copy(), true, oppositeSide, item.colour, item.speed);
@@ -463,17 +539,17 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         item.tried.add(item.side);
         item.toCenter = true;
         item.stack = excess;
-        item.genTimings(holder.getPipeWorld().getTotalWorldTime(), getPipeLength(item.side));
+        item.genTimings(holder.getPipeWorld().getTime(), getPipeLength(item.side));
         items.add(item.timeToDest, item);
         sendItemDataToClient(item);
     }
 
-    private ItemStack fireEventEjectIntoPipe(IFlowItems oFlow, EnumFacing to, ItemStack before, ItemStack excess) {
+    private ItemStack fireEventEjectIntoPipe(IFlowItems oFlow, Direction to, ItemStack before, ItemStack excess) {
         IPipeHolder holder = this.pipe.getHolder();
         return fireEventEjected(holder, new PipeEventItem.Ejected.IntoPipe(holder, this, before, excess, to, oFlow));
     }
 
-    private ItemStack fireEventEjectIntoTile(TileEntity tile, EnumFacing to, ItemStack before, ItemStack excess) {
+    private ItemStack fireEventEjectIntoTile(BlockEntity tile, Direction to, ItemStack before, ItemStack excess) {
         IPipeHolder holder = this.pipe.getHolder();
         return fireEventEjected(holder, new PipeEventItem.Ejected.IntoTile(holder, this, before, excess, to, tile));
     }
@@ -483,7 +559,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         return event.getExcess();
     }
 
-    private void dropItem(ItemStack stack, EnumFacing side, EnumFacing motion, double speed) {
+    private void dropItem(ItemStack stack, Direction side, Direction motion, double speed) {
         if (stack == null || stack.isEmpty()) {
             return;
         }
@@ -492,19 +568,17 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         World world = holder.getPipeWorld();
         BlockPos pos = holder.getPipePos();
 
-        double x = pos.getX() + 0.5 + motion.getFrontOffsetX() * 0.5;
-        double y = pos.getY() + 0.5 + motion.getFrontOffsetY() * 0.5;
-        double z = pos.getZ() + 0.5 + motion.getFrontOffsetZ() * 0.5;
+        double x = pos.getX() + 0.5 + motion.getOffsetX() * 0.5;
+        double y = pos.getY() + 0.5 + motion.getOffsetY() * 0.5;
+        double z = pos.getZ() + 0.5 + motion.getOffsetZ() * 0.5;
         speed += 0.01;
         speed *= 2;
-        EntityItem ent = new EntityItem(world, x, y, z, stack);
-        ent.motionX = motion.getFrontOffsetX() * speed;
-        ent.motionY = motion.getFrontOffsetY() * speed;
-        ent.motionZ = motion.getFrontOffsetZ() * speed;
+        ItemEntity ent = new ItemEntity(world, x, y, z, stack);
+        ent.setVelocity(motion.getOffsetX() * speed, motion.getOffsetY() * speed, motion.getOffsetZ() * speed);
 
         PipeEventItem.Drop drop = new PipeEventItem.Drop(holder, this, ent);
         holder.fireEvent(drop);
-        if (ent.getItem().isEmpty() || ent.isDead) {
+        if (ent.getStack().isEmpty() || ent.isRemoved()) {
             return;
         }
 
@@ -512,15 +586,15 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
     }
 
     @Override
-    public boolean canInjectItems(EnumFacing from) {
+    public boolean canInjectItems(Direction from) {
         return pipe.isConnected(from);
     }
 
     @Nonnull
     @Override
-    public ItemStack injectItem(@Nonnull ItemStack stack, boolean doAdd, EnumFacing from, EnumDyeColor colour,
+    public ItemStack injectItem(@Nonnull ItemStack stack, boolean doAdd, Direction from, DyeColor colour,
         double speed) {
-        if (pipe.getHolder().getPipeWorld().isRemote) {
+        if (pipe.getHolder().getPipeWorld().isClient) {
             throw new IllegalStateException("Cannot inject items on the client side!");
         }
         if (!canInjectItems(from)) {
@@ -539,7 +613,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
             return stack;
         }
         ItemStack toSplit = stack.copy();
-        ItemStack toInsert = toSplit.splitStack(tryInsert.accepted);
+        ItemStack toInsert = toSplit.split(tryInsert.accepted);
 
         if (doAdd) {
             insertItemEvents(toInsert, colour, speed, from);
@@ -553,9 +627,9 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
     }
 
     @Override
-    public void insertItemsForce(@Nonnull ItemStack stack, EnumFacing from, EnumDyeColor colour, double speed) {
+    public void insertItemsForce(@Nonnull ItemStack stack, Direction from, DyeColor colour, double speed) {
         World world = pipe.getHolder().getPipeWorld();
-        if (world.isRemote) {
+        if (world.isClient) {
             throw new IllegalStateException("Cannot inject items on the client side!");
         }
         if (stack.isEmpty()) {
@@ -564,18 +638,18 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         if (speed < 0.01) {
             speed = 0.01;
         }
-        long now = world.getTotalWorldTime();
+        long now = resolveTimeBase(world);
         TravellingItem item = new TravellingItem(stack);
         if (from == null) {
             // Find a reasonable alternative (as it's not allowed to be null)
-            for (EnumFacing f : EnumFacing.values()) {
+            for (Direction f : Direction.values()) {
                 if (!pipe.isConnected(f)) {
                     item.side = f;
                     break;
                 }
             }
             if (item.side == null) {
-                item.side = EnumFacing.UP;
+                item.side = Direction.UP;
             }
         } else {
             item.side = from;
@@ -594,7 +668,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
     }
 
     /** Used internally to split up manual insertions from controlled extractions. */
-    private void insertItemEvents(@Nonnull ItemStack toInsert, EnumDyeColor colour, double speed, EnumFacing from) {
+    private void insertItemEvents(@Nonnull ItemStack toInsert, DyeColor colour, double speed, Direction from) {
         IPipeHolder holder = pipe.getHolder();
 
         PipeEventItem.OnInsert onInsert = new PipeEventItem.OnInsert(holder, this, colour, toInsert, from);
@@ -605,7 +679,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         }
 
         World world = pipe.getHolder().getPipeWorld();
-        long now = world.getTotalWorldTime();
+        long now = resolveTimeBase(world);
 
         TravellingItem item = new TravellingItem(toInsert);
         item.side = from;
@@ -622,6 +696,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         for (List<TravellingItem> list : items.getAllElements()) {
             for (TravellingItem item2 : list) {
                 if (item2.mergeWith(item)) {
+                    sendItemDataToClient(item2);
                     return;
                 }
             }
@@ -663,8 +738,8 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
     }
 
     @Nullable
-    private static EnumSet<EnumFacing> getFirstNonEmptySet(List<EnumSet<EnumFacing>> possible) {
-        for (EnumSet<EnumFacing> set : possible) {
+    private static EnumSet<Direction> getFirstNonEmptySet(List<EnumSet<Direction>> possible) {
+        for (EnumSet<Direction> set : possible) {
             if (set.size() > 0) {
                 return set;
             }
@@ -672,7 +747,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         return null;
     }
 
-    double getPipeLength(EnumFacing side) {
+    double getPipeLength(Direction side) {
         if (side == null) {
             return 0;
         }
@@ -687,7 +762,7 @@ public final class PipeFlowItems extends PipeFlow implements IFlowItems {
         }
     }
 
-    @SideOnly(Side.CLIENT)
+    @Environment(EnvType.CLIENT)
     public List<TravellingItem> getAllItemsForRender() {
         List<TravellingItem> all = new ArrayList<>();
         for (List<TravellingItem> innerList : items.getAllElements()) {

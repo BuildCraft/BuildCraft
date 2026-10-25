@@ -7,14 +7,14 @@ import java.util.Set;
 import com.google.common.collect.ImmutableList;
 import com.google.gson.JsonObject;
 
-import net.minecraft.client.renderer.block.model.BakedQuad;
-import net.minecraft.client.renderer.block.model.IBakedModel;
-import net.minecraft.client.renderer.block.model.ModelRotation;
-import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.ResourceLocation;
+import net.minecraft.client.render.model.BakedQuad;
+import net.minecraft.client.render.model.BakedQuadFactory;
+import net.minecraft.client.render.model.ModelRotation;
+import net.minecraft.client.render.model.json.ItemModelGenerator;
+import net.minecraft.client.render.model.json.JsonUnbakedModel;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.Identifier;
 
-import net.minecraftforge.client.model.ItemLayerModel;
 
 import buildcraft.api.core.BCLog;
 
@@ -28,7 +28,7 @@ import buildcraft.lib.expression.api.IExpressionNode.INodeLong;
 import buildcraft.lib.expression.api.IExpressionNode.INodeObject;
 import buildcraft.lib.expression.node.value.NodeConstantBoolean;
 import buildcraft.lib.expression.node.value.NodeConstantLong;
-import buildcraft.lib.misc.RenderUtil;
+import buildcraft.lib.misc.ColourUtil;
 
 public class VariablePartTextureExpand extends JsonVariableModelPart {
     public final INodeDouble[] from;
@@ -57,22 +57,28 @@ public class VariablePartTextureExpand extends JsonVariableModelPart {
         if (visible.evaluate()) {
             float[] f = bakePosition(from);
             float[] t = bakePosition(to);
-            float[] size = { t[0] - f[0], t[1] - f[1], t[2], f[2] };
+            float[] size = { t[0] - f[0], t[1] - f[1], t[2] - f[2] };
             boolean s = shade.evaluate();
             int l = (int) (light.evaluate() & 15);
-            int rgba = RenderUtil.swapARGBforABGR((int) colour.evaluate());
+            int rgba = ColourUtil.swapArgbToAbgr((int) colour.evaluate());
 
             VariableFaceData data = faceUv.evaluate(spriteLookup);
             // TODO: Use the UV data! (only take part of the texture)
-            ItemLayerModel model = new ItemLayerModel(ImmutableList.of(new ResourceLocation(".")));
-            IBakedModel baked = model.bake(ModelRotation.X0_Y0, DefaultVertexFormats.ITEM, (loc) -> data.sprite);
-            List<BakedQuad> quads = baked.getQuads(null, null, 0);
+            JsonUnbakedModel source = JsonUnbakedModel.deserialize("{\"textures\":{\"layer0\":\"buildcraftlib:blocks/white\"}}");
+            JsonUnbakedModel expanded = new ItemModelGenerator().create(id -> data.sprite, source);
+            List<BakedQuad> quads = new java.util.ArrayList<>();
+            BakedQuadFactory baker = new BakedQuadFactory();
+            for (var element : expanded.getElements()) {
+                element.faces.forEach((direction, face) -> quads.add(baker.bake(element.from, element.to,
+                    face, data.sprite, direction, ModelRotation.X0_Y0, element.rotation, element.shade,
+                    data.sprite.getContents().getId())));
+            }
             for (BakedQuad q : quads) {
                 MutableQuad mut = new MutableQuad();
                 mut.fromBakedItem(q);
                 mut.translated(0, 0, -(7.5 / 16.0));
                 mut.scaled(1, 1, 16);
-                mut.rotate(EnumFacing.SOUTH, evaluateFace(this.face), 0.5f, 0.5f, 0.5f);
+                mut.rotate(Direction.SOUTH, evaluateFace(this.face), 0.5f, 0.5f, 0.5f);
                 mut.scalef(size[0], size[1], size[2]);
                 mut.translated(f[0], f[1], f[2]);
                 mut.setCalculatedNormal();
@@ -85,14 +91,14 @@ public class VariablePartTextureExpand extends JsonVariableModelPart {
         }
     }
 
-    private EnumFacing evaluateFace(INodeObject<String> node) {
+    private Direction evaluateFace(INodeObject<String> node) {
         String s = node.evaluate();
-        EnumFacing side = EnumFacing.byName(s);
+        Direction side = Direction.byName(s);
         if (side == null) {
             if (invalidFaceStrings.add(s)) {
                 BCLog.logger.warn("Invalid facing '" + s + "' from expression '" + node + "'");
             }
-            return EnumFacing.UP;
+            return Direction.UP;
         } else {
             return side;
         }

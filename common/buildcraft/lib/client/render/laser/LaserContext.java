@@ -1,164 +1,62 @@
-/*
- * Copyright (c) 2017 SpaceToad and the BuildCraft team
- * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
- * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
- */
-
+/* Copyright (c) 2017 SpaceToad and the BuildCraft team. SPDX-License-Identifier: MPL-2.0 */
 package buildcraft.lib.client.render.laser;
 
-import javax.vecmath.Matrix4f;
-import javax.vecmath.Point3f;
-import javax.vecmath.Vector3f;
-import javax.vecmath.Vector4f;
-
+import java.util.function.ToIntFunction;
 import net.minecraft.util.math.Vec3d;
-
-import net.minecraftforge.fml.relauncher.Side;
-import net.minecraftforge.fml.relauncher.SideOnly;
-
 import buildcraft.lib.client.model.MutableQuad;
 
-public class LaserContext {
-    public final Matrix4f matrix = new Matrix4f();
-    private final Point3f point = new Point3f();
-    private final Vector4f normal = new Vector4f();
-    private final ILaserRenderer renderer;
+/** Double-precision beam basis; positions are kept in world coordinates until vertex emission. */
+public final class LaserContext {
     public final double length;
-    private final boolean useNormalColour, drawBothSides;
-    private final int minBlockLight;
+    private final ILaserRenderer renderer;
+    private final LaserData_BC8 data;
+    private final Vec3d axis, up, across;
+    private final ToIntFunction<Vec3d> lighting;
+    private final boolean diffuse, doubleSided, valid;
+    private Vec3d normal = Vec3d.ZERO;
+    private float brightness = 1;
+    private final double[][] face = new double[4][];
+    private int faceIndex;
 
-    public LaserContext(ILaserRenderer renderer, LaserData_BC8 data, boolean useNormalColour, boolean isCullEnabled) {
-        this.renderer = renderer;
-        this.useNormalColour = useNormalColour;
-        this.drawBothSides = isCullEnabled;
-        this.minBlockLight = data.minBlockLight;
-        Vec3d delta = data.start.subtract(data.end);
-        double dx = delta.x;
-        double dy = delta.y;
-        double dz = delta.z;
-
-        final double angleY, angleZ;
-
-        double realLength = delta.lengthVector();
-        length = realLength / data.scale;
-        angleZ = Math.PI - Math.atan2(dz, dx);
-        double rl_squared = realLength * realLength;
-        double dy_dy = dy * dy;
-        if (dx == 0 && dz == 0) {
-            final double angle = Math.PI / 2;
-            if (dy < 0) {
-                angleY = angle;
-            } else {
-                angleY = -angle;
-            }
-        } else {
-            dx = Math.sqrt(rl_squared - dy_dy);
-            angleY = -Math.atan2(dy, dx);
-        }
-
-        // Matrix steps:
-        // 1: rotate angles (Y) to make everything work
-        // 2: rotate angles (Z) to make everything work
-        // 3: scale it by the laser's scale
-        // 4: translate forward by "start"
-
-        matrix.setIdentity();
-        Matrix4f holding = new Matrix4f();
-        holding.setIdentity();
-
-        // // Step 4
-        Vector3f translation = new Vector3f();
-        translation.x = (float) data.start.x;
-        translation.y = (float) data.start.y;
-        translation.z = (float) data.start.z;
-        holding.setTranslation(translation);
-        matrix.mul(holding);
-        holding.setIdentity();
-
-        // Step 3
-        holding.m00 = (float) data.scale;
-        holding.m11 = (float) data.scale;
-        holding.m22 = (float) data.scale;
-        matrix.mul(holding);
-        holding.setIdentity();
-
-        // Step 2
-        holding.rotY((float) angleZ);
-        matrix.mul(holding);
-        holding.setIdentity();
-
-        // Step 1
-        holding.rotZ((float) angleY);
-        matrix.mul(holding);
-        holding.setIdentity();
+    public LaserContext(ILaserRenderer renderer, LaserData_BC8 data, boolean diffuse, boolean doubleSided) {
+        this(renderer, data, diffuse, doubleSided,
+            point -> LaserRenderer_BC8.computeLightmap(point.x, point.y, point.z, data.minBlockLight));
     }
-
-    @SideOnly(Side.CLIENT)
+    public LaserContext(ILaserRenderer renderer, LaserData_BC8 data, boolean diffuse, boolean doubleSided,
+            ToIntFunction<Vec3d> lighting) {
+        this.renderer = renderer; this.data = data; this.diffuse = diffuse; this.doubleSided = doubleSided; this.lighting = lighting;
+        Vec3d delta = data.end.subtract(data.start);
+        double distance = delta.length();
+        valid = finite(data.start) && finite(data.end) && Double.isFinite(distance) && distance > 1e-9
+            && Double.isFinite(data.scale) && data.scale > 0 && Double.isFinite(distance / data.scale);
+        length = valid ? distance / data.scale : 0;
+        axis = valid ? delta.multiply(1 / distance) : new Vec3d(1, 0, 0);
+        Vec3d reference = Math.abs(axis.y) > .999 ? new Vec3d(0, 0, 1) : new Vec3d(0, 1, 0);
+        across = axis.crossProduct(reference).normalize();
+        up = across.crossProduct(axis).normalize();
+    }
+    private static boolean finite(Vec3d vector) { return Double.isFinite(vector.x) && Double.isFinite(vector.y) && Double.isFinite(vector.z); }
+    public boolean isValid() { return valid; }
     public void setFaceNormal(double nx, double ny, double nz) {
-        if (useNormalColour) {
-            normal.x = (float) nx;
-            normal.y = (float) ny;
-            normal.z = (float) nz;
-            normal.w = 0;
-            matrix.transform(normal);
-            n[0] = normal.x;
-            n[1] = normal.y;
-            n[2] = normal.z;
-            diffuse = MutableQuad.diffuseLight(n[0], n[1], n[2]);
-        }
+        normal = axis.multiply(nx).add(up.multiply(ny)).add(across.multiply(nz)).normalize();
+        brightness = diffuse ? MutableQuad.diffuseLight((float) normal.x, (float) normal.y, (float) normal.z) : 1;
     }
-
-    private int index = 0;
-    private final double[] x = { 0, 0, 0, 0 };
-    private final double[] y = { 0, 0, 0, 0 };
-    private final double[] z = { 0, 0, 0, 0 };
-    private final double[] u = { 0, 0, 0, 0 };
-    private final double[] v = { 0, 0, 0, 0 };
-    private final int[] l = { 0, 0, 0, 0 };
-    private final float[] n = { 0, 1, 0 };
-    private float diffuse;
-
-    @SideOnly(Side.CLIENT)
-    public void addPoint(double xIn, double yIn, double zIn, double uIn, double vIn) {
-        point.x = (float) xIn;
-        point.y = (float) yIn;
-        point.z = (float) zIn;
-        matrix.transform(point);
-        int lmap = LaserRenderer_BC8.computeLightmap(point.x, point.y, point.z, minBlockLight);
-        x[index] = point.x;
-        y[index] = point.y;
-        z[index] = point.z;
-        u[index] = uIn;
-        v[index] = vIn;
-        l[index] = lmap;
-        index++;
-        if (index == 4) {
-            index = 0;
-            vertex(0);
-            vertex(1);
-            vertex(2);
-            vertex(3);
-            if (drawBothSides) {
-                n[0] = -n[0];
-                n[1] = -n[1];
-                n[2] = -n[2];
-                diffuse = MutableQuad.diffuseLight(n[0], n[1], n[2]);
-                vertex(3);
-                vertex(2);
-                vertex(1);
-                vertex(0);
+    public void addPoint(double x, double y, double z, double u, double v) {
+        if (!valid) return;
+        Vec3d point = data.start.add(axis.multiply(x * data.scale)).add(up.multiply(y * data.scale)).add(across.multiply(z * data.scale));
+        int light = lighting.applyAsInt(point);
+        renderer.vertex(point.x, point.y, point.z, u, v, light, (float) normal.x, (float) normal.y, (float) normal.z, brightness);
+        if (doubleSided) {
+            face[faceIndex++] = new double[] {point.x, point.y, point.z, u, v, light};
+            if (faceIndex == 4) {
+                float reverseShade = diffuse ? MutableQuad.diffuseLight((float)-normal.x, (float)-normal.y, (float)-normal.z) : 1;
+                for (int i = 3; i >= 0; i--) {
+                    double[] vertex = face[i];
+                    renderer.vertex(vertex[0], vertex[1], vertex[2], vertex[3], vertex[4], (int)vertex[5],
+                        (float)-normal.x, (float)-normal.y, (float)-normal.z, reverseShade);
+                }
+                faceIndex = 0;
             }
-            n[0] = 0;
-            n[1] = 1;
-            n[2] = 0;
-        }
-    }
-
-    private void vertex(int i) {
-        if (useNormalColour) {
-            renderer.vertex(x[i], y[i], z[i], u[i], v[i], l[i], n[0], n[1], n[2], diffuse);
-        } else {
-            renderer.vertex(x[i], y[i], z[i], u[i], v[i], l[i], 0, 1, 0, 1);
         }
     }
 }

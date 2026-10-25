@@ -6,174 +6,110 @@
 
 package buildcraft.lib.tile.item;
 
+import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.util.collection.DefaultedList;
+import net.minecraft.util.math.Direction;
+import net.fabricmc.fabric.api.transfer.v1.item.ItemVariant;
+import net.fabricmc.fabric.api.transfer.v1.storage.Storage;
+import net.fabricmc.fabric.api.transfer.v1.storage.base.CombinedStorage;
+import buildcraft.api.core.EnumPipePart;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.EnumSet;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
-import java.util.Set;
+import java.util.Objects;
 
-import javax.annotation.Nonnull;
-
-import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.util.EnumFacing;
-import net.minecraft.util.NonNullList;
-
-import net.minecraftforge.common.capabilities.Capability;
-import net.minecraftforge.common.capabilities.ICapabilityProvider;
-import net.minecraftforge.common.util.INBTSerializable;
-import net.minecraftforge.items.IItemHandler;
-import net.minecraftforge.items.IItemHandlerModifiable;
-
-import buildcraft.api.core.EnumPipePart;
-
-import buildcraft.lib.misc.CapUtil;
-import buildcraft.lib.misc.InventoryUtil;
-
-public class ItemHandlerManager implements ICapabilityProvider, INBTSerializable<NBTTagCompound> {
-    public enum EnumAccess {
-        /** An {@link IItemHandler} that shouldn't be accessible by external sources. */
-        NONE,
-        /** Same as {@link #NONE}, but the contents of this inventory won't be dropped when the block is removed.
-         * Additionally the items will be considered "free", and so items can be duplicated into these slots */
-        PHANTOM,
-        INSERT,
-        EXTRACT,
-        /** Full interaction is allowed. */
-        BOTH
-    }
+/** Named, persistent slot groups with direction-aware Fabric Transfer API views. */
+public class ItemHandlerManager {
 
     public final StackChangeCallback callback;
-    private final List<IItemHandlerModifiable> handlersToDrop = new ArrayList<>();
-    private final Map<EnumPipePart, Wrapper> wrappers = new EnumMap<>(EnumPipePart.class);
-    private final Map<String, INBTSerializable<NBTTagCompound>> handlers = new HashMap<>();
+    private final Map<String, ItemHandlerSimple> handlers = new LinkedHashMap<>();
+    private final List<ItemHandlerSimple> handlersToDrop = new ArrayList<>();
+    private final Map<EnumPipePart, List<Storage<ItemVariant>>> sideViews = new EnumMap<>(EnumPipePart.class);
+
+    public enum EnumAccess {
+        NONE, INSERT, EXTRACT, BOTH, PHANTOM
+    }
 
     public ItemHandlerManager(StackChangeCallback defaultCallback) {
         this.callback = defaultCallback;
-        for (EnumPipePart part : EnumPipePart.VALUES) {
-            wrappers.put(part, new Wrapper());
-        }
+        for (EnumPipePart part : EnumPipePart.VALUES) sideViews.put(part, new ArrayList<>());
     }
 
-    public <T extends INBTSerializable<NBTTagCompound> & IItemHandlerModifiable> T addInvHandler(String key, T handler,
-        EnumAccess access, EnumPipePart... parts) {
-        if (parts == null) {
-            parts = new EnumPipePart[0];
-        }
-        IItemHandlerModifiable external = handler;
-        if (access == EnumAccess.NONE || access == EnumAccess.PHANTOM) {
-            external = null;
-            if (parts.length > 0) {
-                throw new IllegalArgumentException(
-                    "Completely useless to not allow access to multiple sides! Just don't pass any sides!");
-            }
-        } else if (access == EnumAccess.EXTRACT) {
-            external = new WrappedItemHandlerExtract(handler);
-        } else if (access == EnumAccess.INSERT) {
-            external = new WrappedItemHandlerInsert(handler);
-        }
+    public ItemHandlerSimple addInvHandler(String name, int size, EnumAccess access, EnumPipePart... parts) {
+        return addInvHandler(name, new ItemHandlerSimple(size, callback), access, parts);
+    }
 
-        if (external != null) {
-            Set<EnumPipePart> visited = EnumSet.noneOf(EnumPipePart.class);
-            for (EnumPipePart part : parts) {
-                if (part == null) part = EnumPipePart.CENTER;
-                if (visited.add(part)) {
-                    Wrapper wrapper = wrappers.get(part);
-                    wrapper.handlers.add(external);
-                    wrapper.genWrapper();
-                }
-            }
+    public ItemHandlerSimple addInvHandler(String name, int size, StackInsertionChecker checker,
+        EnumAccess access, EnumPipePart... parts) {
+        return addInvHandler(name, size, checker, StackInsertionFunction.getDefaultInserter(), access, parts);
+    }
+
+    public ItemHandlerSimple addInvHandler(String name, int size, StackInsertionChecker checker,
+        StackInsertionFunction inserter, EnumAccess access, EnumPipePart... parts) {
+        return addInvHandler(name, new ItemHandlerSimple(size, checker, inserter, callback), access, parts);
+    }
+
+    public <T extends ItemHandlerSimple> T addInvHandler(String name, T handler, EnumAccess access,
+        EnumPipePart... parts) {
+        Objects.requireNonNull(name, "name");
+        Objects.requireNonNull(handler, "handler");
+        Objects.requireNonNull(access, "access");
+        if (handlers.containsKey(name) || handlers.containsValue(handler)) {
+            throw new IllegalArgumentException("Inventory group is already registered: " + name);
         }
-        if (access != EnumAccess.PHANTOM) {
-            handlersToDrop.add(handler);
+        if (parts == null) parts = new EnumPipePart[0];
+        if ((access == EnumAccess.NONE || access == EnumAccess.PHANTOM) && parts.length > 0) {
+            throw new IllegalArgumentException("Private and phantom inventories cannot be exposed on a face");
         }
-        handlers.put(key, handler);
+        handlers.put(name, handler);
+        if (access != EnumAccess.PHANTOM) handlersToDrop.add(handler);
+        EnumSet<EnumPipePart> visited = EnumSet.noneOf(EnumPipePart.class);
+        Storage<ItemVariant> storage = handler.asStorage(
+            access == EnumAccess.INSERT || access == EnumAccess.BOTH,
+            access == EnumAccess.EXTRACT || access == EnumAccess.BOTH);
+        for (EnumPipePart part : parts) {
+            if (part == null) part = EnumPipePart.CENTER;
+            if (visited.add(part)) sideViews.get(part).add(storage);
+        }
         return handler;
     }
 
-    public ItemHandlerSimple addInvHandler(String key, int size, EnumAccess access, EnumPipePart... parts) {
-        ItemHandlerSimple handler = new ItemHandlerSimple(size, callback);
-        return addInvHandler(key, handler, access, parts);
+    /** A null side denotes the center view, matching the original slot-group API. */
+    public Storage<ItemVariant> getStorage(Direction side) {
+        List<Storage<ItemVariant>> views = sideViews.get(EnumPipePart.fromFacing(side));
+        return views.isEmpty() ? null : new CombinedStorage<>(views);
     }
 
-    public ItemHandlerSimple addInvHandler(String key, int size, StackInsertionChecker checker, EnumAccess access,
-        EnumPipePart... parts) {
-        ItemHandlerSimple handler = new ItemHandlerSimple(size, callback);
-        handler.setChecker(checker);
-        return addInvHandler(key, handler, access, parts);
-    }
-
-    public ItemHandlerSimple addInvHandler(String key, int size, StackInsertionFunction insertionFunction,
-        EnumAccess access, EnumPipePart... parts) {
-        ItemHandlerSimple handler = new ItemHandlerSimple(size, callback);
-        handler.setInsertor(insertionFunction);
-        return addInvHandler(key, handler, access, parts);
-    }
-
-    public ItemHandlerSimple addInvHandler(String key, int size, StackInsertionChecker checker,
-        StackInsertionFunction insertionFunction, EnumAccess access, EnumPipePart... parts) {
-        ItemHandlerSimple handler = new ItemHandlerSimple(size, checker, insertionFunction, callback);
-        return addInvHandler(key, handler, access, parts);
-    }
-
-    public void addDrops(NonNullList<ItemStack> toDrop) {
-        for (IItemHandlerModifiable itemHandler : handlersToDrop) {
-            InventoryUtil.addAll(itemHandler, toDrop);
+    public void addDrops(DefaultedList<ItemStack> toDrop) {
+        for (ItemHandlerSimple handler : handlersToDrop) {
+            for (ItemStack stack : handler.stacks) {
+                if (!stack.isEmpty()) toDrop.add(stack.copy());
+            }
         }
     }
 
-    @Override
-    public boolean hasCapability(@Nonnull Capability<?> capability, EnumFacing facing) {
-        if (capability == CapUtil.CAP_ITEMS) {
-            Wrapper wrapper = wrappers.get(EnumPipePart.fromFacing(facing));
-            return wrapper.combined != null;
+    public void clearForRemoval() {
+        for (ItemHandlerSimple handler : handlersToDrop) {
+            for (int slot = 0; slot < handler.getSlots(); slot++) handler.setStackInSlot(slot, ItemStack.EMPTY);
         }
-        return false;
     }
 
-    @Override
-    public <T> T getCapability(@Nonnull Capability<T> capability, EnumFacing facing) {
-        if (capability == CapUtil.CAP_ITEMS) {
-            Wrapper wrapper = wrappers.get(EnumPipePart.fromFacing(facing));
-            return CapUtil.CAP_ITEMS.cast(wrapper.combined);
-        }
-        return null;
-    }
-
-    @Override
-    public NBTTagCompound serializeNBT() {
-        NBTTagCompound nbt = new NBTTagCompound();
-        for (Entry<String, INBTSerializable<NBTTagCompound>> entry : handlers.entrySet()) {
-            String key = entry.getKey();
-            nbt.setTag(key, entry.getValue().serializeNBT());
-        }
+    public NbtCompound serializeNBT() {
+        NbtCompound nbt = new NbtCompound();
+        handlers.forEach((name, handler) -> nbt.put(name, handler.serializeNBT()));
         return nbt;
     }
 
-    @Override
-    public void deserializeNBT(NBTTagCompound nbt) {
-        for (Entry<String, INBTSerializable<NBTTagCompound>> entry : handlers.entrySet()) {
-            String key = entry.getKey();
-            entry.getValue().deserializeNBT(nbt.getCompoundTag(key));
-        }
+    /** Forge-compat alias for {@link #serializeNBT()}. */
+    public NbtCompound createNbt() {
+        return serializeNBT();
     }
 
-    private static class Wrapper {
-        private final List<IItemHandlerModifiable> handlers = new ArrayList<>();
-        private IItemHandlerModifiable combined = null;// TODO: This should be an IItemTransactor as well.
-
-        public void genWrapper() {
-            if (handlers.size() == 1) {
-                // No need to wrap it
-                combined = handlers.get(0);
-                return;
-            }
-            IItemHandlerModifiable[] arr = new IItemHandlerModifiable[handlers.size()];
-            arr = handlers.toArray(arr);
-            combined = new CombinedItemHandlerWrapper(arr);
-        }
+    public void deserializeNBT(NbtCompound nbt) {
+        handlers.forEach((name, handler) -> handler.deserializeNBT(nbt.getCompound(name)));
     }
 }

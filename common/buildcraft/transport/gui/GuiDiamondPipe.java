@@ -2,59 +2,35 @@
  * Copyright (c) 2017 SpaceToad and the BuildCraft team
  * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
  * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/
+ *
+ * Ported to Fabric 1.20.1 by R.Chen (https://github.com/MantraChen).
  */
-
 package buildcraft.transport.gui;
 
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.inventory.IInventory;
-import net.minecraft.util.ResourceLocation;
+import net.fabricmc.api.EnvType;
+import net.fabricmc.api.Environment;
 
-import net.minecraftforge.items.IItemHandler;
-
-import buildcraft.lib.BCLibConfig;
-import buildcraft.lib.gui.GuiBC8;
-import buildcraft.lib.gui.GuiIcon;
-import buildcraft.lib.misc.LocaleUtil;
-
-import buildcraft.transport.container.ContainerDiamondPipe;
-import buildcraft.transport.pipe.behaviour.PipeBehaviourDiamond;
-
-public class GuiDiamondPipe extends GuiBC8<ContainerDiamondPipe> {
-    private static final ResourceLocation TEXTURE = new ResourceLocation("buildcrafttransport:textures/gui/filter.png");
-    private static final ResourceLocation TEXTURE_CB = new ResourceLocation("buildcrafttransport:textures/gui/filter_cb.png");
+@Environment(EnvType.CLIENT)
+public class GuiDiamondPipe extends buildcraft.lib.gui.GuiBC8<buildcraft.transport.container.ContainerDiamondPipe> {
     private static final int SIZE_X = 175, SIZE_Y = 225;
-    private static final GuiIcon ICON_GUI = new GuiIcon(TEXTURE, 0, 0, SIZE_X, SIZE_Y);
-    private static final GuiIcon ICON_GUI_CB = new GuiIcon(TEXTURE_CB, 0, 0, SIZE_X, SIZE_Y);
+    private static final buildcraft.lib.gui.GuiIcon BACKGROUND = new buildcraft.lib.gui.GuiIcon(
+        new net.minecraft.util.Identifier("buildcrafttransport:textures/gui/filter.png"), 0, 0, SIZE_X, SIZE_Y);
+    private static final buildcraft.lib.gui.GuiIcon ACCESSIBLE_BACKGROUND = new buildcraft.lib.gui.GuiIcon(
+        new net.minecraft.util.Identifier("buildcrafttransport:textures/gui/filter_cb.png"), 0, 0, SIZE_X, SIZE_Y);
 
-    IInventory playerInventory;
-    IItemHandler filterInventory;
-
-    public GuiDiamondPipe(EntityPlayer player, PipeBehaviourDiamond pipe) {
-        super(new ContainerDiamondPipe(player, pipe));
-        this.playerInventory = player.inventory;
-        this.filterInventory = pipe.filters;
+    public GuiDiamondPipe(buildcraft.transport.container.ContainerDiamondPipe handler, net.minecraft.entity.player.PlayerInventory inventory,
+            net.minecraft.text.Text title) {
+        super(handler, inventory, title);
         xSize = SIZE_X;
         ySize = SIZE_Y;
     }
-
-    @Override
-    protected void drawForegroundLayer() {
-        String string = LocaleUtil.localize("gui.pipes.emerald.title");
-        double titleX = mainGui.rootElement.getX() + 8;
-        double titleY = mainGui.rootElement.getY() + 6;
-        fontRenderer.drawString(string, (int) titleX, (int) titleY, 0x404040);
-
-        double invY = mainGui.rootElement.getY() + ySize - 97;
-        fontRenderer.drawString(LocaleUtil.localize("gui.inventory"), (int) titleX, (int) invY, 0x404040);
+    @Override public void drawElementBackgrounds(net.minecraft.client.gui.DrawContext context, float partialTicks) {
+        (buildcraft.lib.BCLibConfig.colourBlindMode ? ACCESSIBLE_BACKGROUND : BACKGROUND).drawAt(rootElement);
+        super.drawElementBackgrounds(context, partialTicks);
     }
-
-    @Override
-    protected void drawBackgroundLayer(float partialTicks) {
-        if (BCLibConfig.colourBlindMode) {
-            ICON_GUI_CB.drawAt(mainGui.rootElement);
-        } else {
-            ICON_GUI.drawAt(mainGui.rootElement);
-        }
+    @Override public void drawElementForegrounds(net.minecraft.client.gui.DrawContext context, float partialTicks) {
+        context.drawText(textRenderer, title, x + 8, y + 6, 0x404040, false);
+        context.drawText(textRenderer, playerInventoryTitle, x + 8, y + SIZE_Y - 97, 0x404040, false);
+        super.drawElementForegrounds(context, partialTicks);
     }
 }

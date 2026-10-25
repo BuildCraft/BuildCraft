@@ -6,8 +6,8 @@
 
 package buildcraft.factory.container;
 
-import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.inventory.Slot;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.screen.slot.Slot;
 import net.minecraft.item.ItemStack;
 
 import buildcraft.lib.gui.ContainerBCTile;
@@ -19,9 +19,21 @@ public class ContainerDistiller extends ContainerBCTile<TileDistiller_BC8> {
     public final WidgetFluidTank widgetInputTank;
     public final WidgetFluidTank widgetOutputGasTank;
     public final WidgetFluidTank widgetOutputLiquidTank;
+    private final net.minecraft.screen.PropertyDelegate properties;
 
-    public ContainerDistiller(EntityPlayer player, TileDistiller_BC8 tank) {
-        super(player, tank);
+    public ContainerDistiller(PlayerEntity player, TileDistiller_BC8 tank) {
+        this(player, 0, tank);
+    }
+    public ContainerDistiller(PlayerEntity player, int syncId, TileDistiller_BC8 tank) {
+        super(buildcraft.factory.BCFactoryScreens.DISTILLER, player, syncId, tank);
+        properties = player.getWorld().isClient ? new net.minecraft.screen.ArrayPropertyDelegate(2)
+            : new net.minecraft.screen.PropertyDelegate() {
+                public int size() { return 2; }
+                public int get(int index) { return index == 0 ? tank.getProgressScaled()
+                    : (int) (tank.getStoredPower() / buildcraft.api.mj.MjAPI.MJ); }
+                public void set(int index, int value) {}
+            };
+        addProperties(properties);
 
         addFullPlayerInventory(79);
 
@@ -29,23 +41,18 @@ public class ContainerDistiller extends ContainerBCTile<TileDistiller_BC8> {
         widgetOutputGasTank = addWidget(new WidgetFluidTank(this, tank.tankGasOut));
         widgetOutputLiquidTank = addWidget(new WidgetFluidTank(this, tank.tankLiquidOut));
     }
+    public int getProgress() { return properties.get(0); }
+    public int getStoredMj() { return properties.get(1); }
 
     @Override
-    public ItemStack transferStackInSlot(EntityPlayer player, int index) {
-        // The only slots are player slots -- try to interact with the tank
-
-        if (!player.world.isRemote) {
-            Slot slot = inventorySlots.get(index);
-            ItemStack stack = slot.getStack();
-            ItemStack original = stack.copy();
-            stack = tile.tankIn.transferStackToTank(this, stack);
-            if (!ItemStack.areItemStacksEqual(stack, original)) {
-                slot.putStack(stack);
-                detectAndSendChanges();
-                return ItemStack.EMPTY;
+    public ItemStack quickMove(PlayerEntity player, int index) {
+        if (!player.getWorld().isClient && canUse(player) && index >= 0 && index < slots.size()) {
+            Slot slot = slots.get(index);
+            if (slot.inventory == player.getInventory() && tile.tankIn.interactInventorySlot(this, slot)) {
+                sendContentUpdates();
             }
         }
-
-        return super.transferStackInSlot(player, index);
+        // Fluid exchange already changed the actual inventory transactionally; no ordinary item move occurred.
+        return ItemStack.EMPTY;
     }
 }
