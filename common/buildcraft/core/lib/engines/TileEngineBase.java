@@ -8,6 +8,7 @@
  */
 package buildcraft.core.lib.engines;
 
+import gnu.trove.map.hash.TIntObjectHashMap;
 import io.netty.buffer.ByteBuf;
 
 import net.minecraft.block.Block;
@@ -33,6 +34,9 @@ import buildcraft.core.lib.block.TileBuildCraft;
 import buildcraft.core.lib.utils.MathUtils;
 import buildcraft.core.lib.utils.ResourceUtils;
 import buildcraft.core.lib.utils.Utils;
+
+import java.util.HashMap;
+import java.util.Map;
 
 public abstract class TileEngineBase extends TileBuildCraft implements IPipeConnection, IEnergyHandler, IEngine, IHeatable {
 	// TEMP
@@ -64,6 +68,22 @@ public abstract class TileEngineBase extends TileBuildCraft implements IPipeConn
 
 	private boolean isPumping = false; // Used for SMP synch
 
+	public static class TextureCache {
+		private ResourceLocation cachedBaseTexture;
+		private ResourceLocation cachedChamberTexture;
+		private ResourceLocation cachedTrunkTexture;
+	}
+	private static final TIntObjectHashMap<TextureCache> textureCacheMap = new TIntObjectHashMap<TextureCache>();
+	private static final TextureCache EMPTY;
+
+	static {
+		ResourceLocation missingno = new ResourceLocation("missingno");
+		EMPTY = new TextureCache();
+		EMPTY.cachedBaseTexture = missingno;
+		EMPTY.cachedChamberTexture = missingno;
+		EMPTY.cachedTrunkTexture = TRUNK_OVERHEAT_TEXTURE;
+	}
+
 	public TileEngineBase() {
 	}
 
@@ -74,7 +94,7 @@ public abstract class TileEngineBase extends TileBuildCraft implements IPipeConn
 		}
 	}
 
-	private String getTexturePrefix() {
+	private BlockEngineBase getBlockEngineBase() {
 		if (!(blockType instanceof BlockEngineBase)) {
 			Block engineBase = worldObj.getBlock(xCoord, yCoord, zCoord);
 			if (engineBase instanceof BlockEngineBase) {
@@ -85,49 +105,71 @@ public abstract class TileEngineBase extends TileBuildCraft implements IPipeConn
 			}
 		}
 
-		return ((BlockEngineBase) blockType).getTexturePrefix(getBlockMetadata(), true);
+		return ((BlockEngineBase) blockType);
 	}
 
+	private String getTexturePrefix() {
+		BlockEngineBase engineBlock = getBlockEngineBase();
+		return engineBlock == null ? null : engineBlock.getTexturePrefix(getBlockMetadata(), true);
+	}
+
+	private TextureCache getTextureCache() {
+		BlockEngineBase engineBlock = getBlockEngineBase();
+		if (engineBlock != null) {
+			int key = (Block.getIdFromBlock(engineBlock) << 4) + getBlockMetadata();
+			TextureCache cache = textureCacheMap.get(key);
+			if (cache == null) {
+				String texturePrefix = getTexturePrefix();
+				if (texturePrefix == null) {
+				    cache = EMPTY;
+				} else {
+					cache = new TextureCache();
+                    cache.cachedBaseTexture = new ResourceLocation(texturePrefix + "/base.png");
+					cache.cachedChamberTexture = new ResourceLocation(texturePrefix + "/chamber.png");
+					if (ResourceUtils.resourceExists(getTexturePrefix() + "/trunk.png")) {
+						cache.cachedTrunkTexture = new ResourceLocation(texturePrefix + "/trunk.png");
+					}
+				}
+				textureCacheMap.put(key, cache);
+			}
+			return cache;
+		} else {
+			return EMPTY;
+		}
+	}
+
+	public static void onTextureReload() {
+		textureCacheMap.clear();
+	}
 
 	public ResourceLocation getBaseTexture() {
-		if (getTexturePrefix() != null) {
-			return new ResourceLocation(getTexturePrefix() + "/base.png");
-		} else {
-			return new ResourceLocation("missingno");
-		}
+		return getTextureCache().cachedBaseTexture;
 	}
 
 	public ResourceLocation getChamberTexture() {
-		if (getTexturePrefix() != null) {
-			return new ResourceLocation(getTexturePrefix() + "/chamber.png");
-		} else {
-			return new ResourceLocation("missingno");
-		}
+		return getTextureCache().cachedChamberTexture;
 	}
 
 	public ResourceLocation getTrunkTexture(EnergyStage stage) {
-		if (getTexturePrefix() == null) {
-			return TRUNK_OVERHEAT_TEXTURE;
+		TextureCache cache = getTextureCache();
+		if (cache.cachedTrunkTexture != null) {
+			return cache.cachedTrunkTexture;
 		}
 
-		if (ResourceUtils.resourceExists(getTexturePrefix() + "/trunk.png")) {
-			return new ResourceLocation(getTexturePrefix() + "/trunk.png");
-		}
-
-		switch (stage) {
-			case BLUE:
-				return TRUNK_BLUE_TEXTURE;
-			case GREEN:
-				return TRUNK_GREEN_TEXTURE;
-			case YELLOW:
-				return TRUNK_YELLOW_TEXTURE;
-			case RED:
-				return TRUNK_RED_TEXTURE;
-			case OVERHEAT:
-				return TRUNK_OVERHEAT_TEXTURE;
-			default:
-				return TRUNK_RED_TEXTURE;
-		}
+        switch (stage) {
+            case BLUE:
+                return TRUNK_BLUE_TEXTURE;
+            case GREEN:
+                return TRUNK_GREEN_TEXTURE;
+            case YELLOW:
+                return TRUNK_YELLOW_TEXTURE;
+            case RED:
+                return TRUNK_RED_TEXTURE;
+            case OVERHEAT:
+                return TRUNK_OVERHEAT_TEXTURE;
+            default:
+                return TRUNK_RED_TEXTURE;
+        }
 	}
 
 	public boolean onBlockActivated(EntityPlayer player, ForgeDirection side) {
@@ -427,12 +469,14 @@ public abstract class TileEngineBase extends TileBuildCraft implements IPipeConn
 	public void invalidate() {
 		super.invalidate();
 		checkOrientation = true;
+		onTextureReload();
 	}
 
 	@Override
 	public void validate() {
 		super.validate();
 		checkOrientation = true;
+		onTextureReload();
 	}
 
 	@Override
